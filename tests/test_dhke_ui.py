@@ -15,7 +15,7 @@ from locksmith.ui.vault.credentials.received.list import ReceivedCredentialsList
 from locksmith.db.basing import DhkeRound, LocksmithBaser
 from dhke_harness import Network, issued_pair, prepared_grant
 from test_credentialing import _issue
-from test_dhke import _accept, _run, _send_grant, fast_dhke as fast_dhke
+from test_dhke import _accept, _run, _send_grant
 from test_keri_v2_compat import _deliver_ipex, ipex_vaults as ipex_vaults
 
 NOTE = "This issuer doesn't support revocation visibility"

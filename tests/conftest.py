@@ -30,6 +30,14 @@ def cleanup_qt_widgets(qapp):
 
 
 @pytest.fixture
+def fast_dhke(monkeypatch):
+    """Run DhkeDoer on every scheduler turn instead of once per second of doer time."""
+    from locksmith.core import dhke
+    monkeypatch.setattr(dhke.DhkeDoer, 'Tock', 0.0)
+    return dhke
+
+
+@pytest.fixture
 def mailbox_routes(request, monkeypatch):
     """Give unit-test habitats real signed routes to an unavailable local service."""
     from keri import kering

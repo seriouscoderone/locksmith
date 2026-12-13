@@ -2,19 +2,19 @@
 import logging
 from contextlib import closing
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pysodium
 import pytest
-from hio.base import doing as _d
+from hio.base import doing
 from keri import kering
 from keri.acdc import Regery, acdcmap, blindate, dhkeQuery, grant as ipexGrant, loadHandlers, regcept
 from keri.app import habbing
 from keri.core import Blinder, Diger, Encrypter, Number, Salter
 from keri.help import helping
 
-from locksmith.core import auxiliary
-from locksmith.core import credentialing as _cred
+from locksmith.core import auxiliary, credentialing, ipexing
 from locksmith.db.basing import DhkeRound, LocksmithBaser
 from dhke_harness import Network, issued_pair, prepared_grant
 from test_keri_v2_compat import _deliver_ipex, _retry_ipex, ipex_vaults as ipex_vaults
@@ -199,8 +199,6 @@ def test_hook_errors_are_logged_not_raised(ipex_vaults, monkeypatch, caplog):
 
 
 def test_deliver_sends_one_stream_through_the_route(ipex_vaults, monkeypatch):
-    from hio.base import doing as _doing
-    from locksmith.core import ipexing
     network = Network(monkeypatch)
     pair = issued_pair(ipex_vaults, network, 'deliver')
     # A Grant the receiver has not seen: built and retained by the sender only.
@@ -208,9 +206,9 @@ def test_deliver_sends_one_stream_through_the_route(ipex_vaults, monkeypatch):
     stream = bytes(ipexing.prepare(pair.sender.vault, pair.issuer, grant, atc))
     assert not pair.receiver.vault.exc.complete(grant.said)
 
-    class Sender(_doing.DoDoer):
+    class Sender(doing.DoDoer):
         def __init__(self):
-            super().__init__(doers=[_doing.doify(self.go)])
+            super().__init__(doers=[doing.doify(self.go)])
 
         def go(self, tymth=None, tock=0.0, **kwa):
             self.wind(tymth)
@@ -220,7 +218,7 @@ def test_deliver_sends_one_stream_through_the_route(ipex_vaults, monkeypatch):
 
     sender = Sender()
     sender.done = False
-    _doing.Doist(doers=[sender], tock=0.03125, limit=2.0).do()
+    doing.Doist(doers=[sender], tock=0.03125, limit=2.0).do()
     assert sender.done
     assert network.sent == [(pair.holder.pre, stream)]
     # The Network feeds the delivered stream to the receiver vault that owns the recipient.
@@ -228,13 +226,11 @@ def test_deliver_sends_one_stream_through_the_route(ipex_vaults, monkeypatch):
 
 
 def test_deliver_closes_entered_children_when_enter_fails(ipex_vaults, monkeypatch):
-    from hio.base import doing as _doing
-    from locksmith.core import ipexing
     pair = issued_pair(ipex_vaults, Network(monkeypatch), 'deliver-enter')
     stream = bytes(pair.issuer.replay(gvrsn=kering.Vrsn_2_0))
     events = []
 
-    class Child(_doing.Doer):
+    class Child(doing.Doer):
         def __init__(self, name, fail=False, **kwa):
             super().__init__(**kwa)
             self.name, self.fail = name, fail
@@ -250,11 +246,11 @@ def test_deliver_closes_entered_children_when_enter_fails(ipex_vaults, monkeypat
     monkeypatch.setattr(ipexing.forwarding.StreamPoster, 'sendDirect',
                         lambda self, hab, endpoints, msg: [Child('first'), Child('second', fail=True)])
 
-    class Sender(_doing.DoDoer):
+    class Sender(doing.DoDoer):
         error = None
 
         def __init__(self):
-            super().__init__(doers=[_doing.doify(self.go)])
+            super().__init__(doers=[doing.doify(self.go)])
 
         def go(self, tymth=None, tock=0.0, **kwa):
             self.wind(tymth)
@@ -265,18 +261,16 @@ def test_deliver_closes_entered_children_when_enter_fails(ipex_vaults, monkeypat
                 self.error = ex
 
     sender = Sender()
-    _doing.Doist(doers=[sender], tock=0.03125, limit=1.0).do()
+    doing.Doist(doers=[sender], tock=0.03125, limit=1.0).do()
     assert isinstance(sender.error, OSError)
     assert events[0] == ('enter', 'first')
     assert ('exit', 'first') in events
 
 
-from locksmith.core import ipexing as _ipexing
-
 
 def _send_grant(pair, network):
-    grant, atc = _ipexing.grant(pair.sender.vault, pair.issuer, pair.said, pair.holder.pre)
-    _ipexing.submit(pair.sender.vault, pair.issuer, grant, atc)
+    grant, atc = ipexing.grant(pair.sender.vault, pair.issuer, pair.said, pair.holder.pre)
+    ipexing.submit(pair.sender.vault, pair.issuer, grant, atc)
     # Only the sender runs: the holder parses the delivery inline (Network._receive), and
     # its doers stay idle so later tests choose when its DhkeDoer runs.
     network.run(pair.sender)
@@ -285,7 +279,7 @@ def _send_grant(pair, network):
 
 
 def _accept(pair, grant, network):
-    admit, _ = _ipexing.admit(pair.receiver.vault, pair.holder, grant.said, send=True)
+    admit, _ = ipexing.admit(pair.receiver.vault, pair.holder, grant.said, send=True)
     network.run(pair.receiver, pair.sender)
     assert pair.receiver.vault.db.outbox.get((admit.said,)).status == 'submitted'
     assert pair.sender.vault.exc.complete(admit.said)
@@ -336,19 +330,9 @@ def test_ipex_fixture_grants_are_not_bundled(ipex_vaults):
     sender, receiver = ipex_vaults('fixture-s'), ipex_vaults('fixture-r')
     issuer, holder, reg, rip, issued, credential, proof = _ipex_fixture(sender, receiver)
     grant, atc = native.grant(issuer, holder.pre, 'Grant', proof)
-    _ipexing.prepare(sender.vault, issuer, grant, atc)
+    ipexing.prepare(sender.vault, issuer, grant, atc)
     assert not auxiliary.issuer_applicable(sender.vault, issuer, grant)
 
-
-from types import SimpleNamespace
-
-
-@pytest.fixture
-def fast_dhke(monkeypatch):
-    """Run DhkeDoer on every scheduler turn instead of once per second of doer time."""
-    from locksmith.core import dhke
-    monkeypatch.setattr(dhke.DhkeDoer, 'Tock', 0.0)
-    return dhke
 
 
 def _run(network, *apps, turns=64):
@@ -359,8 +343,8 @@ def test_holder_offline_gets_query_and_reply_flows_later(ipex_vaults, monkeypatc
     network = Network(monkeypatch)
     pair = issued_pair(ipex_vaults, network, 'offline')
     pair.receiver.close_vault()
-    grant, atc = _ipexing.grant(pair.sender.vault, pair.issuer, pair.said, pair.holder.pre)
-    _ipexing.submit(pair.sender.vault, pair.issuer, grant, atc)
+    grant, atc = ipexing.grant(pair.sender.vault, pair.issuer, pair.said, pair.holder.pre)
+    ipexing.submit(pair.sender.vault, pair.issuer, grant, atc)
     _run(network, pair.sender)
     assert network.held[pair.holder.pre]          # Grant + query waiting like a mailbox
     pair.receiver = network.add(ipex_vaults('offline-holder'))
@@ -375,8 +359,8 @@ def test_issuer_restart_rearms_identical_query(ipex_vaults, monkeypatch, fast_dh
     network = Network(monkeypatch)
     pair = issued_pair(ipex_vaults, network, 'rearm')
     pair.receiver.close_vault()                    # hold the reply path back
-    grant, atc = _ipexing.grant(pair.sender.vault, pair.issuer, pair.said, pair.holder.pre)
-    _ipexing.submit(pair.sender.vault, pair.issuer, grant, atc)
+    grant, atc = ipexing.grant(pair.sender.vault, pair.issuer, pair.said, pair.holder.pre)
+    ipexing.submit(pair.sender.vault, pair.issuer, grant, atc)
     _run(network, pair.sender)
     pair.sender.close_vault()
     pair.sender = network.add(ipex_vaults('rearm-issuer'))
@@ -392,14 +376,14 @@ def test_reply_before_first_doer_pass_after_issuer_restart(ipex_vaults, monkeypa
     network = Network(monkeypatch)
     pair = issued_pair(ipex_vaults, network, 'mailboxfirst')
     pair.receiver.close_vault()
-    grant, atc = _ipexing.grant(pair.sender.vault, pair.issuer, pair.said, pair.holder.pre)
-    _ipexing.submit(pair.sender.vault, pair.issuer, grant, atc)
+    grant, atc = ipexing.grant(pair.sender.vault, pair.issuer, pair.said, pair.holder.pre)
+    ipexing.submit(pair.sender.vault, pair.issuer, grant, atc)
     _run(network, pair.sender)
     pair.sender.close_vault()
     pair.receiver = network.add(ipex_vaults('mailboxfirst-holder'))
     network.flush(pair.holder.pre)                 # the holder answers inside its hook
     holder = pair.receiver.hby.habByPre(pair.holder.pre)   # the reopened vault's own Hab
-    admit, admit_atc = _ipexing.admit(pair.receiver.vault, holder, grant.said)
+    admit, admit_atc = ipexing.admit(pair.receiver.vault, holder, grant.said)
     frame = _holder_round(pair, grant).reply.encode() + bytes(admit.raw) + bytes(admit_atc)
     pair.sender = network.add(ipex_vaults('mailboxfirst-issuer'))
     assert (auxiliary.exchange_id(grant), '/ipex/dhke') not in pair.sender.vault.auxiliary.requests
@@ -416,7 +400,7 @@ def test_closed_grant_deletes_issuer_private_key(ipex_vaults, monkeypatch, fast_
     monkeypatch.setattr(auxiliary.LocksmithAuxiliaryHandler, '_answer', lambda self, q, k: None)
     grant = _send_grant(pair, network)
     assert _issuer_round(pair, grant).sk_cipher
-    _ipexing.respond(pair.receiver.vault, grant.said, 'Spurn')
+    ipexing.respond(pair.receiver.vault, grant.said, 'Spurn')
     _run(network, pair.receiver, pair.sender)
     record = _issuer_round(pair, grant)
     assert record.sk_cipher == '' and record.salt == ''
@@ -429,7 +413,7 @@ def test_expired_grant_deletes_issuer_private_key(ipex_vaults, monkeypatch, fast
     grant = _send_grant(pair, network)
     assert _issuer_round(pair, grant).sk_cipher
     # Patched only now: submit() and SendIpexDoer also consult expiry_error.
-    monkeypatch.setattr(_ipexing, 'expiry_error', lambda vault, exn: 'This exchange has expired.')
+    monkeypatch.setattr(ipexing, 'expiry_error', lambda vault, exn: 'This exchange has expired.')
     _run(network, pair.sender)
     record = _issuer_round(pair, grant)
     assert record.sk_cipher == '' and record.salt == ''
@@ -450,7 +434,7 @@ def test_saved_to_file_admit_still_delivers_reply(ipex_vaults, monkeypatch, fast
     network = Network(monkeypatch)
     pair = issued_pair(ipex_vaults, network, 'fileadmit')
     grant = _send_grant(pair, network)
-    _ipexing.admit(pair.receiver.vault, pair.holder, grant.said, send=False)
+    ipexing.admit(pair.receiver.vault, pair.holder, grant.said, send=False)
     assert pair.receiver.hby.db.erpy.get(keys=(grant.said,)) is not None
     assert not _holder_round(pair, grant).reply_sent
     _run(network, pair.receiver, pair.sender)
@@ -482,7 +466,7 @@ def test_bad_round_does_not_block_other_rounds(ipex_vaults, monkeypatch, fast_dh
     extra = ('Eextrareg', auxiliary.exchange_id(grant), auxiliary.ISSUER)
     pair.sender.vault.db.dhke.put(extra, DhkeRound(role='issuer', grant=grant.said, peer=pair.holder.pre,
                                                    sk_cipher='Oextra'))
-    _ipexing.respond(pair.receiver.vault, grant.said, 'Spurn')
+    ipexing.respond(pair.receiver.vault, grant.said, 'Spurn')
     _run(network, pair.receiver, pair.sender)
     assert pair.sender.vault.db.dhke.get(extra).sk_cipher == ''
 
@@ -521,7 +505,7 @@ def test_holder_reply_uses_backoff(ipex_vaults, monkeypatch, fast_dhke):
         calls.append(recipient)
         raise OSError('issuer unreachable')
         yield  # a generator, like deliver()
-    monkeypatch.setattr(_ipexing, 'deliver', unreachable)
+    monkeypatch.setattr(ipexing, 'deliver', unreachable)
     _run(network, pair.receiver, turns=8)
     held = _holder_round(pair, grant)
     assert calls == [pair.issuer.pre]
@@ -541,7 +525,7 @@ def test_cleanup_prunes_unusable_holder_rounds(ipex_vaults, monkeypatch):
     pair.receiver.vault.dhke.cleanup()
     assert db.dhke.get(gone) is None
     assert _holder_round(pair, grant) is not None        # a live Grant keeps its round
-    _ipexing.respond(pair.receiver.vault, grant.said, 'Spurn')
+    ipexing.respond(pair.receiver.vault, grant.said, 'Spurn')
     pair.receiver.vault.dhke.cleanup()
     assert _holder_round(pair, grant) is None             # spurned, and no accepted credential uses it
 
@@ -708,7 +692,7 @@ def test_reply_marked_sent_between_jobs_stays_sent(ipex_vaults, monkeypatch, fas
         delivered.append(recipient)
         yield 0.0
     monkeypatch.setattr(fast_dhke.DhkeDoer, '_holder', holder)
-    monkeypatch.setattr(_ipexing, 'deliver', deliver)
+    monkeypatch.setattr(ipexing, 'deliver', deliver)
     for job in vault.dhke.jobs():
         for _ in job:
             pass
@@ -803,8 +787,8 @@ def test_failing_rearm_after_restart_backs_off(ipex_vaults, monkeypatch, fast_dh
 
 
 def _revoke_and_sync(pair):
-    doer = _cred.RevokeCredentialDoer(pair.sender, pair.said)
-    _d.Doist(doers=[doer], tock=0.03125, limit=31).do()
+    doer = credentialing.RevokeCredentialDoer(pair.sender, pair.said)
+    doing.Doist(doers=[doer], tock=0.03125, limit=31).do()
     assert doer.done and not doer.deeds
     update = pair.sender.vault.rgy.store.event(pair.sender.vault.db.issued.get((pair.said,)).update)
     _deliver_ipex(pair.receiver.vault, pair.issuer.replay(gvrsn=kering.Vrsn_2_0))
@@ -817,13 +801,13 @@ def test_holder_sees_revoked_after_dhke_and_after_reopen(ipex_vaults, monkeypatc
     pair = issued_pair(ipex_vaults, network, 'revoked')
     grant = _send_grant(pair, network)
     _accept(pair, grant, network)
-    assert _cred.credential(pair.receiver.vault, pair.said)['status']['et'] == 'issued'
+    assert credentialing.credential(pair.receiver.vault, pair.said)['status']['et'] == 'issued'
     _revoke_and_sync(pair)
-    assert _cred.credential(pair.sender.vault, pair.said)['status']['et'] == 'revoked'
-    assert _cred.credential(pair.receiver.vault, pair.said)['status']['et'] == 'revoked'
+    assert credentialing.credential(pair.sender.vault, pair.said)['status']['et'] == 'revoked'
+    assert credentialing.credential(pair.receiver.vault, pair.said)['status']['et'] == 'revoked'
     pair.receiver.close_vault()
     reopened = ipex_vaults('revoked-holder')
-    assert _cred.credential(reopened.vault, pair.said)['status']['et'] == 'revoked'
+    assert credentialing.credential(reopened.vault, pair.said)['status']['et'] == 'revoked'
 
 
 def test_revocation_without_salt_still_revokes_and_warns(ipex_vaults, monkeypatch, caplog):
@@ -834,19 +818,19 @@ def test_revocation_without_salt_still_revokes_and_warns(ipex_vaults, monkeypatc
     _accept(pair, grant, network)
     # credentialing logs through a hio ogler logger: propagate=False, level CRITICAL. caplog's
     # handler sits on the root logger, so attach it to this logger directly.
-    level = _cred.logger.level
-    _cred.logger.addHandler(caplog.handler)
-    _cred.logger.setLevel(logging.WARNING)
+    level = credentialing.logger.level
+    credentialing.logger.addHandler(caplog.handler)
+    credentialing.logger.setLevel(logging.WARNING)
     try:
         _revoke_and_sync(pair)
     finally:
-        _cred.logger.removeHandler(caplog.handler)
-        _cred.logger.setLevel(level)
+        credentialing.logger.removeHandler(caplog.handler)
+        credentialing.logger.setLevel(level)
     assert 'without a shared salt' in caplog.text
-    assert _cred.credential(pair.sender.vault, pair.said)['status']['et'] == 'revoked'
-    status = _cred.credential(pair.receiver.vault, pair.said)['status']
+    assert credentialing.credential(pair.sender.vault, pair.said)['status']['et'] == 'revoked'
+    status = credentialing.credential(pair.receiver.vault, pair.said)['status']
     assert status['et'] == 'unknown' and status['reason'] == 'no_shared_salt'
-    sent = _cred.credential(pair.sender.vault, pair.said, grant_said=grant.said)['status']
+    sent = credentialing.credential(pair.sender.vault, pair.said, grant_said=grant.said)['status']
     assert 'reason' not in sent                  # the issuer's view of its own Grant
 
 
@@ -862,7 +846,7 @@ def test_foreign_issuer_round_is_ignored(ipex_vaults, monkeypatch):
     pair.receiver.vault.db.dhke.put(planted, auxiliary.DhkeRound(
         role='issuee', grant='Eplanted', peer=pair.holder.pre,
         salt=auxiliary.seal_salt(pair.receiver.vault, Salter())))
-    status = _cred.credential(pair.receiver.vault, pair.said)['status']
+    status = credentialing.credential(pair.receiver.vault, pair.said)['status']
     assert status['et'] == 'unknown' and status['reason'] == 'no_shared_salt'
     assert pair.receiver.vault.db.dhke.get(planted).derived == {}
 
@@ -879,7 +863,7 @@ def test_regrant_after_spurn_uses_newest_salt(ipex_vaults, monkeypatch, fast_dhk
     pair = issued_pair(ipex_vaults, network, 'regrant')
     first = _send_grant(pair, network)
     _run(network, pair.receiver, pair.sender)           # reply delivered by DhkeDoer
-    _ipexing.respond(pair.receiver.vault, first.said, 'Spurn')
+    ipexing.respond(pair.receiver.vault, first.said, 'Spurn')
     _run(network, pair.receiver, pair.sender)
     second = _send_grant(pair, network)
     _accept(pair, second, network)
@@ -889,7 +873,7 @@ def test_regrant_after_spurn_uses_newest_salt(ipex_vaults, monkeypatch, fast_dhk
     update = _revoke_and_sync(pair)
     assert _blinded_with(pair, update, _issuer_round(pair, second))
     assert not _blinded_with(pair, update, _issuer_round(pair, first))
-    assert _cred.credential(pair.receiver.vault, pair.said)['status']['et'] == 'revoked'
+    assert credentialing.credential(pair.receiver.vault, pair.said)['status']['et'] == 'revoked'
 
 
 def test_derived_blinders_are_deduplicated(ipex_vaults, monkeypatch):
@@ -901,7 +885,7 @@ def test_derived_blinders_are_deduplicated(ipex_vaults, monkeypatch):
     held = _holder_round(pair, grant)
     twin = auxiliary.DhkeRound(role='issuee', grant='Etwin', peer=held.peer, salt=held.salt)
     pair.receiver.vault.db.dhke.put((pair.regk, 'Etwin', 'issuee'), twin)
-    acdc = _cred.SerderACDC(sad=_cred.credential(pair.receiver.vault, pair.said)['sad'])
+    acdc = credentialing.SerderACDC(sad=credentialing.credential(pair.receiver.vault, pair.said)['sad'])
     proofs = auxiliary.derived_blinders(pair.receiver.vault, acdc, [update], set())
     assert [proof.said for proof in proofs] == [update.sad['b']]
     assert auxiliary.derived_blinders(pair.receiver.vault, acdc, [update], set())[0].said == update.sad['b']
@@ -914,7 +898,7 @@ def test_deleting_received_credential_forgets_its_salts(ipex_vaults, monkeypatch
     grant = _send_grant(pair, network)
     _accept(pair, grant, network)
     assert auxiliary.issuee_rounds(pair.receiver.vault, pair.regk, pair.issuer.pre)
-    assert _cred.delete_credential(pair.receiver.vault, pair.said, received=True)
+    assert credentialing.delete_credential(pair.receiver.vault, pair.said, received=True)
     assert auxiliary.issuee_rounds(pair.receiver.vault, pair.regk, pair.issuer.pre) == []
 
 
@@ -926,13 +910,13 @@ def test_spurned_newer_grant_does_not_take_the_admitted_grants_salt(ipex_vaults,
     newer = _send_grant(pair, network)
     _run(network, pair.receiver, pair.sender)
     assert _issuer_round(pair, older).salt and _issuer_round(pair, newer).salt
-    _ipexing.respond(pair.receiver.vault, newer.said, 'Spurn')
+    ipexing.respond(pair.receiver.vault, newer.said, 'Spurn')
     _run(network, pair.receiver, pair.sender)
     assert _holder_round(pair, newer) is None            # pruned: no accepted credential used it yet
     _accept(pair, older, network)
     update = _revoke_and_sync(pair)
     assert _blinded_with(pair, update, _issuer_round(pair, older))
-    assert _cred.credential(pair.receiver.vault, pair.said)['status']['et'] == 'revoked'
+    assert credentialing.credential(pair.receiver.vault, pair.said)['status']['et'] == 'revoked'
 
 
 def test_unreadable_salt_does_not_block_revocation(ipex_vaults, monkeypatch, caplog):
@@ -946,16 +930,16 @@ def test_unreadable_salt_does_not_block_revocation(ipex_vaults, monkeypatch, cap
         raise ValueError('decryption failed')
 
     monkeypatch.setattr(auxiliary, 'issuer_salt', unreadable)
-    level = _cred.logger.level
-    _cred.logger.addHandler(caplog.handler)
-    _cred.logger.setLevel(logging.WARNING)
+    level = credentialing.logger.level
+    credentialing.logger.addHandler(caplog.handler)
+    credentialing.logger.setLevel(logging.WARNING)
     try:
-        doer = _cred.RevokeCredentialDoer(pair.sender, pair.said)
-        _d.Doist(doers=[doer], tock=0.03125, limit=31).do()
+        doer = credentialing.RevokeCredentialDoer(pair.sender, pair.said)
+        doing.Doist(doers=[doer], tock=0.03125, limit=31).do()
     finally:
-        _cred.logger.removeHandler(caplog.handler)
-        _cred.logger.setLevel(level)
-    assert _cred.credential(pair.sender.vault, pair.said)['status']['et'] == 'revoked'
+        credentialing.logger.removeHandler(caplog.handler)
+        credentialing.logger.setLevel(level)
+    assert credentialing.credential(pair.sender.vault, pair.said)['status']['et'] == 'revoked'
     assert 'without a shared salt' in caplog.text
     assert 'Credential revocation failed' not in caplog.text
 
@@ -971,7 +955,7 @@ def test_unreadable_holder_round_degrades_to_unknown(ipex_vaults, monkeypatch):
         raise ValueError('decryption failed')
 
     monkeypatch.setattr(auxiliary, 'open_salt', undecryptable)
-    listed = _cred.credentials(pair.receiver.vault, received=True)
+    listed = credentialing.credentials(pair.receiver.vault, received=True)
     assert [entry['status']['et'] for entry in listed] == ['unknown']
 
 
@@ -984,8 +968,8 @@ def test_received_credential_whose_view_crashes_can_be_deleted(ipex_vaults, monk
     def crash(vault, nest):
         raise RuntimeError('unreadable evidence')
 
-    monkeypatch.setattr(_cred, 'authentication', crash)
-    assert _cred.delete_credential(pair.receiver.vault, pair.said, received=True)
+    monkeypatch.setattr(credentialing, 'authentication', crash)
+    assert credentialing.delete_credential(pair.receiver.vault, pair.said, received=True)
     assert pair.receiver.vault.db.accepted.get((pair.said,)) is None
     assert auxiliary.issuee_rounds(pair.receiver.vault, pair.regk, pair.issuer.pre) == []
 
@@ -999,8 +983,8 @@ def test_unreadable_grant_still_deletes_and_keeps_salts(ipex_vaults, monkeypatch
     def unreadable(hby, said):
         raise RuntimeError('corrupt Grant')
 
-    monkeypatch.setattr(_cred.exchanging, 'loadParsedNestedSubstreams', unreadable)
-    assert _cred.delete_credential(pair.receiver.vault, pair.said, received=True)
+    monkeypatch.setattr(credentialing.exchanging, 'loadParsedNestedSubstreams', unreadable)
+    assert credentialing.delete_credential(pair.receiver.vault, pair.said, received=True)
     assert pair.receiver.vault.db.accepted.get((pair.said,)) is None
     assert auxiliary.issuee_rounds(pair.receiver.vault, pair.regk, pair.issuer.pre)
 
@@ -1012,7 +996,7 @@ def test_deleting_keeps_salts_another_accepted_credential_uses(ipex_vaults, monk
     _accept(pair, grant, network)
     # A non-Locksmith issuer can put several credentials in one registry.
     monkeypatch.setattr(auxiliary, 'accepted_registries', lambda vault: {pair.regk})
-    assert _cred.delete_credential(pair.receiver.vault, pair.said, received=True)
+    assert credentialing.delete_credential(pair.receiver.vault, pair.said, received=True)
     assert auxiliary.issuee_rounds(pair.receiver.vault, pair.regk, pair.issuer.pre)
 
 
@@ -1080,10 +1064,10 @@ def test_variant_b_grant_from_keripy_issuer_is_accepted(ipex_vaults, ax):
         assert grant.said not in vault.auxiliary.grants
 
         sn = holder.kever.sn
-        admit, admit_atc = _ipexing.admit(vault, holder, grant.said)
+        admit, admit_atc = ipexing.admit(vault, holder, grant.said)
         assert vault.exc.complete(admit.said)
         assert holder.kever.sn == sn + bool(ax)              # an AX Grant makes admit anchor the Admit
-        assert _cred.credential(vault, acdc.said)['status']['et'] == 'issued'
+        assert credentialing.credential(vault, acdc.said)['status']['et'] == 'issued'
 
         # The keripy issuer accepts the Admit once its own Grant has the proof (as test_auxing.py does).
         issuer_rgy.store.accept(rip.said, 1, bup)
@@ -1164,7 +1148,7 @@ def test_no_secret_reaches_the_logs(ipex_vaults, monkeypatch, caplog):
         grant = _send_grant(pair, network)
         _accept(pair, grant, network)
         _revoke_and_sync(pair)
-        assert _cred.credential(pair.receiver.vault, pair.said)['status']['et'] == 'revoked'
+        assert credentialing.credential(pair.receiver.vault, pair.said)['status']['et'] == 'revoked'
         # Nothing created or reset a logger mid-run (a lazy ogler.getLogger() call would put
         # a logger back to CRITICAL and strip caplog's handler): the capture held throughout.
         assert matching() == loggers
@@ -1227,7 +1211,7 @@ def test_reply_and_admit_in_one_frame(ipex_vaults, monkeypatch):
     pair = issued_pair(ipex_vaults, network, 'oneframe')
     grant = prepared_grant(pair)
     _query_to_holder(pair, grant)
-    admit, atc = _ipexing.admit(pair.receiver.vault, pair.holder, grant.said)
+    admit, atc = ipexing.admit(pair.receiver.vault, pair.holder, grant.said)
     frame = _holder_round(pair, grant).reply.encode() + bytes(admit.raw) + bytes(atc)
     _deliver_ipex(pair.sender.vault, frame)
     record = _issuer_round(pair, grant)

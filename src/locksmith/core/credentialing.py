@@ -14,7 +14,7 @@ from hio.base import doing
 from keri import help, kering
 from keri.acdc import Registrar, acdcmap, messaging, regeventing
 from keri.app.habbing import GroupHab
-from keri.core import (Aggor, Compactor, Blinder, BlindState, BoundState, Diger, Noncer, Salter, Number, SerderACDC,
+from keri.core import (Aggor, Compactor, Blinder, BlindState, Diger, Noncer, Salter, Number, SerderACDC,
                        SerderKERI, SealSource, messagize, parsing, scheming)
 from keri.help import helping
 from keri.peer import exchanging
