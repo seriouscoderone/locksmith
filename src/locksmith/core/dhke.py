@@ -28,6 +28,8 @@ class DhkeDoer(doing.DoDoer):
         # escrowed Grant SAID -> (registry progress at its last retry, failed retries, retry_at or None)
         self.pending_heads = {}
         self.in_use = (None, frozenset())  # (accepted-credential fingerprint, their registries)
+        # Exchanges whose early re-arm was tried in this process; later tries wait for _resend.
+        self.rearm_tried = set()
         super().__init__(doers=[doing.doify(self.dhkeDo)], always=True, **kwa)
 
     @classmethod
@@ -81,8 +83,9 @@ class DhkeDoer(doing.DoDoer):
                 if cue.get('kin') == 'auxiliary':
                     continue
                 if cue.get('kin') == 'keystate':
-                    # Every DHKE delivery starts with the sender's KEL, so the next resend repairs this.
-                    logger.info('DHKE sender key state missing for %s at sn %s', cue.get('aid'), cue.get('sn'))
+                    # Raised by DHKE and by KRAM alike; nothing here consumes it. Every DHKE delivery
+                    # starts with the sender's KEL, so a DHKE resend repairs it.
+                    logger.info('Sender key state missing for %s at sn %s', cue.get('aid'), cue.get('sn'))
                     continue
                 cues.append(cue)
 
@@ -184,6 +187,7 @@ class DhkeDoer(doing.DoDoer):
                 issuer.setdefault(xid, []).append((keys, record))
             elif role == auxiliary.ISSUEE and record.reply and not record.reply_sent:
                 holder.setdefault(record.grant, []).append((keys, record))
+        self.rearm_tried.intersection_update(issuer)  # forget exchanges with no open round
         for xid, entries in issuer.items():
             try:
                 job = self._issuer(xid, entries)
@@ -233,9 +237,19 @@ class DhkeDoer(doing.DoDoer):
         hab = hby.habByPre(grant.pre)
         if hab is None:
             return None
-        if (xid, auxing.DHKE_ROUTE) not in self.vault.auxiliary.requests:
-            # Re-arm keripy's in-memory round; processReply also does this when a reply arrives first.
-            auxiliary.issuer_query(self.vault, hab, grant)
+        if (xid, auxing.DHKE_ROUTE) not in self.vault.auxiliary.requests and xid not in self.rearm_tried:
+            # Re-arm keripy's in-memory round once per process; processReply also does this when a
+            # reply arrives first, and every _resend rebuilds the query, which re-arms it.
+            self.rearm_tried.add(xid)
+            try:
+                auxiliary.issuer_query(self.vault, hab, grant)
+            except Exception:
+                logger.exception('DHKE query for exchange %s could not be re-armed; backing off', xid)
+                # Nothing persisted by the failed build; fresh records, pinned with no yield in between.
+                for keys, record in self._fresh(entries, lambda record: record.sk_cipher):
+                    record.query_sent_at, record.attempts = now(), record.attempts + 1
+                    db.dhke.pin(keys, record)
+                return None
         first = entries[0][1]
         if first.query_sent_at == 0.0:
             for keys, record in entries:

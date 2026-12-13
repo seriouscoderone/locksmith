@@ -762,3 +762,34 @@ def test_failing_query_build_backs_off(ipex_vaults, monkeypatch, fast_dhke):
     _run(network, pair.sender, turns=8)
     assert _issuer_round(pair, grant).attempts == 1
     assert len(builds) == 1                                      # backed off, not retried every pass
+
+
+def test_failing_rearm_after_restart_backs_off(ipex_vaults, monkeypatch, fast_dhke):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'rearmfail')
+    monkeypatch.setattr(auxiliary.LocksmithAuxiliaryHandler, '_answer', lambda self, q, k: None)
+    clock = [1_000_000.0]
+    monkeypatch.setattr(fast_dhke, 'now', lambda: clock[0])
+    grant = _send_grant(pair, network)
+    _run(network, pair.sender, turns=8)                          # first pass stamps query_sent_at
+    pair.sender.close_vault()
+    pair.sender = network.add(ipex_vaults('rearmfail-issuer'))
+    assert (auxiliary.exchange_id(grant), '/ipex/dhke') not in pair.sender.vault.auxiliary.requests
+    builds = []
+
+    def broken(vault, hab, grant):
+        builds.append(grant.said)
+        raise kering.ValidationError('query build failed')
+    monkeypatch.setattr(auxiliary, 'issuer_query', broken)
+    _run(network, pair.sender, turns=8)                          # keripy is not armed after the restart
+    assert len(builds) == 1 and _issuer_round(pair, grant).attempts == 1
+    for _ in range(3):                                           # still inside wait(1)
+        clock[0] += 10
+        _run(network, pair.sender, turns=8)
+    assert len(builds) == 1
+    clock[0] += fast_dhke.DhkeDoer.wait(1)
+    _run(network, pair.sender, turns=8)
+    assert len(builds) == 2 and _issuer_round(pair, grant).attempts == 2
+    clock[0] += 10
+    _run(network, pair.sender, turns=8)
+    assert len(builds) == 2
