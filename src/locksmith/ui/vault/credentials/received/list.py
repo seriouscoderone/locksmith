@@ -41,6 +41,7 @@ class ReceivedCredentialsListPage(CredentialInventoryPage):
         ('Ipex', 'accepted'),
         ('ReceiveCredentialDoer', 'credential_received'),
         ('DeleteReceivedCredential', 'credential_deleted'),
+        ('Dhke', 'established'),
     }
 
     def __init__(self, parent: "VaultPage" = None):

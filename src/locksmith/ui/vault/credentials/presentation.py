@@ -146,6 +146,13 @@ def status_label(status):
             'authenticated': 'Authenticated'}.get(status.get('et'), 'Unknown state')
 
 
+def status_detail(status):
+    """The full status text for detail views; tables keep status_label's short form."""
+    if status.get('et') == 'unknown' and status.get('reason') == 'no_shared_salt':
+        return 'Revocation status unavailable: the issuer did not complete key exchange'
+    return status_label(status)
+
+
 def rules_text(rules):
     """Keep disclosed terms readable without treating a commitment as rule text."""
     if not isinstance(rules, Mapping):

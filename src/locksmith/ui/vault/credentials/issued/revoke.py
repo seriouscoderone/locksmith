@@ -3,7 +3,9 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel
 from keri.core import SerderACDC
 
+from locksmith.core import auxiliary
 from locksmith.core.credentialing import RevokeCredentialDoer
+from locksmith.ui import colors
 from locksmith.ui.toolkit.widgets import LocksmithDialog, LocksmithButton, LocksmithInvertedButton
 from locksmith.ui.vault.shared.witness_auth_mixin import WitnessAuthenticationPanel
 
@@ -23,6 +25,12 @@ class RevokeCredentialDialog(LocksmithDialog):
         layout.addWidget(notice)
         record = self.vault.db.issued.get((credential_said,))
         acdc = SerderACDC(raw=record.raw.encode()) if record else None
+        if acdc is not None and acdc.regid and self._without_salt(acdc.regid):
+            warning = QLabel('The holder has not completed key exchange, so they will not see this '
+                             'revocation. Verifiers still will.')
+            warning.setWordWrap(True)
+            warning.setStyleSheet(f'color: {colors.WARNING_TEXT};')
+            layout.addWidget(warning)
         hab = self.vault.hby.habByPre(acdc.israid) if acdc else None
         self.auth_panel = None
         if hab and hab.kever.wits:
@@ -42,6 +50,14 @@ class RevokeCredentialDialog(LocksmithDialog):
         if not acdc or not acdc.regid or not hab:
             self.revoke_button.setEnabled(False)
             self.show_error('This credential has no local revocable registry')
+
+    def _without_salt(self, regk):
+        """True when revoking now would use no shared salt, as RevokeCredentialDoer decides."""
+        try:
+            return auxiliary.issuer_salt(self.vault, regk) is None
+        except Exception:
+            # The doer revokes without a salt when it cannot read one; warn the same way.
+            return True
 
     def _revoke(self):
         if self._closed or self.app.vault is not self.vault or self.vault.closed:

@@ -230,6 +230,37 @@ def grant_blinders(vault, grant):
     return proofs
 
 
+def holder_dhke_state(vault, grant):
+    """'established' if every DHKE registry of this incoming Grant has a holder round,
+    'none' if it should have and does not, 'not_applicable' otherwise.
+
+    Only rounds answered for the Grant's sender count, as in issuee_rounds.
+    """
+    nests = exchanging.loadParsedNestedSubstreams(vault.hby, grant.said)
+    regks = dhke_registries(grant, nests)
+    origins = grant.sad.get('a', {}).get('o') or []
+    origin = next((nest.serder for nest in nests if origins and nest.serder.said == origins[0]), None)
+    if not regks or origin is None or (origin.israid, origin.iseaid) != (grant.pre, grant.sad['ri']):
+        return 'not_applicable'
+    if isinstance(vault.hby.habByPre(grant.sad['ri']), GroupHab):
+        return 'none'  # Group holders take the no-DHKE path.
+    xid = exchange_id(grant)
+    for regk in regks:
+        record = vault.db.dhke.get((regk, xid, ISSUEE))
+        if record is None or record.peer != grant.pre:
+            return 'none'
+    return 'established'
+
+
+def issuer_dhke_state(vault, regk):
+    """'complete' once any issuer round for the registry has a salt, 'pending' while
+    rounds await a reply, 'not started' without rounds."""
+    issued = [record for _, record in rounds(vault, regk, ISSUER)]
+    if any(record.salt for record in issued):
+        return 'complete'
+    return 'pending' if issued else 'not started'
+
+
 def forget_issuee_rounds(vault, regk, issuer):
     """Delete the holder rounds a deleted credential could have used."""
     for keys, _ in issuee_rounds(vault, regk, issuer):
