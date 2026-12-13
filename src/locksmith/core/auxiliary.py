@@ -127,6 +127,37 @@ def issuer_query(vault, hab, grant):
     return bytes(serder.raw) + bytes(atc)
 
 
+def issuer_applicable(vault, hab, grant):
+    """True when this wallet should run DHKE for an outgoing Grant it delivers over the network."""
+    origins = grant.sad.get('a', {}).get('o') if grant.route == '/ipex/grant' else None
+    if not origins or isinstance(hab, GroupHab) or grant.sad.get('ri') in vault.hby.prefixes:
+        return False
+    if vault.db.issued.get(keys=(origins[0],)) is None:
+        return False  # Only credentials this wallet issued; held credentials are presented, not issued.
+    nests = exchanging.loadParsedNestedSubstreams(vault.hby, grant.said)
+    origin = next((nest.serder for nest in nests if nest.serder.said == origins[0]), None)
+    return bool(origin is not None and origin.regid
+                and (origin.israid, origin.iseaid) == (grant.pre, grant.sad['ri']))
+
+
+def _holder_rounds_for_grant(vault, grant_said):
+    return [(keys, record) for keys, record in vault.db.dhke.getTopItemIter()
+            if keys[2] == ISSUEE and record.grant == grant_said]
+
+
+def saved_replies(vault, grant_said):
+    """This holder's signed DHKE reply streams for a Grant, without duplicates."""
+    return list(dict.fromkeys(record.reply.encode()
+                              for _, record in _holder_rounds_for_grant(vault, grant_said) if record.reply))
+
+
+def mark_replies_sent(vault, grant_said):
+    for keys, record in _holder_rounds_for_grant(vault, grant_said):
+        if not record.reply_sent:
+            record.reply_sent = True
+            vault.db.dhke.pin(keys, record)
+
+
 class LocksmithAuxiliaryHandler(auxing.AuxiliaryHandler):
     """keripy's in-memory auxiliary handler, plus durable DHKE state for one vault.
 

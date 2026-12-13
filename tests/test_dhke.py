@@ -262,3 +262,72 @@ def test_deliver_closes_entered_children_when_enter_fails(ipex_vaults, monkeypat
     assert isinstance(sender.error, OSError)
     assert events[0] == ('enter', 'first')
     assert ('exit', 'first') in events
+
+
+from locksmith.core import ipexing as _ipexing
+
+
+def _send_grant(pair, network):
+    grant, atc = _ipexing.grant(pair.sender.vault, pair.issuer, pair.said, pair.holder.pre)
+    _ipexing.submit(pair.sender.vault, pair.issuer, grant, atc)
+    # Only the sender runs: the holder parses the delivery inline (Network._receive), and
+    # its doers stay idle so later tests choose when its DhkeDoer runs.
+    network.run(pair.sender)
+    assert pair.sender.vault.db.outbox.get((grant.said,)).status == 'submitted'
+    return grant
+
+
+def _accept(pair, grant, network):
+    admit, _ = _ipexing.admit(pair.receiver.vault, pair.holder, grant.said, send=True)
+    network.run(pair.receiver, pair.sender)
+    assert pair.receiver.vault.db.outbox.get((admit.said,)).status == 'submitted'
+    assert pair.sender.vault.exc.complete(admit.said)
+    return admit
+
+
+def test_grant_and_query_travel_together_and_establish_one_salt(ipex_vaults, monkeypatch):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'bundle')
+    grant = _send_grant(pair, network)
+    to_holder = [msg for pre, msg in network.sent if pre == pair.holder.pre]
+    assert len(to_holder) == 1 and grant.raw in to_holder[0] and b'/ipex/dhke' in to_holder[0]
+    assert to_holder[0].index(grant.raw) < to_holder[0].index(b'/ipex/dhke')
+    held = _holder_round(pair, grant)
+    assert held.salt and not held.reply_sent
+    before = _issuer_round(pair, grant)
+    assert before.sk_cipher and not before.salt      # only the reply carried with the Admit can establish it
+    admit = _accept(pair, grant, network)
+    to_issuer = [msg for pre, msg in network.sent if pre == pair.issuer.pre][-1]
+    assert to_issuer.index(held.reply.encode()) < to_issuer.index(admit.raw)
+    issuer = _issuer_round(pair, grant)
+    assert issuer.salt and not issuer.sk_cipher
+    assert (auxiliary.open_salt(pair.sender.vault, issuer.salt).qb64
+            == auxiliary.open_salt(pair.receiver.vault, held.salt).qb64)
+    assert _holder_round(pair, grant).reply_sent
+
+
+def test_local_admit_clears_auxiliary_state(ipex_vaults, monkeypatch):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'clear')
+    grant = _send_grant(pair, network)
+    key = (auxiliary.exchange_id(grant), '/ipex/dhke')
+    assert key in pair.receiver.vault.auxiliary.requests
+    _accept(pair, grant, network)
+    assert key not in pair.receiver.vault.auxiliary.requests
+    assert key not in pair.sender.vault.auxiliary.requests
+
+
+def test_file_grant_gets_no_query(ipex_vaults, monkeypatch):
+    pair = issued_pair(ipex_vaults, Network(monkeypatch), 'file')
+    grant = prepared_grant(pair)
+    assert _issuer_round(pair, grant) is None and _holder_round(pair, grant) is None
+
+
+def test_ipex_fixture_grants_are_not_bundled(ipex_vaults):
+    from keri.acdc import ipexing as native
+    from test_keri_v2_compat import _ipex_fixture
+    sender, receiver = ipex_vaults('fixture-s'), ipex_vaults('fixture-r')
+    issuer, holder, reg, rip, issued, credential, proof = _ipex_fixture(sender, receiver)
+    grant, atc = native.grant(issuer, holder.pre, 'Grant', proof)
+    _ipexing.prepare(sender.vault, issuer, grant, atc)
+    assert not auxiliary.issuer_applicable(sender.vault, issuer, grant)

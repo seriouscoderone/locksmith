@@ -11,14 +11,14 @@ import uuid
 from hio.base import doing
 from hio.core.http import httping
 from keri import help, kering
-from keri.acdc import Registrar, evaluating, ipexing, regeventing
+from keri.acdc import Registrar, auxing, evaluating, ipexing, regeventing
 from keri.app import agenting, forwarding
 from keri.app.habbing import GroupHab
 from keri.core import Aggor, Compactor, Saider, SealEvent, SerderACDC, SerderKERI, parsing
 from keri.help import helping
 from keri.peer import exchanging
 
-from locksmith.core import credentialing
+from locksmith.core import auxiliary, credentialing
 from locksmith.core.auxiliary import LocksmithAuxiliaryHandler
 from locksmith.core.messaging import delivery_route, receiving_ready
 from locksmith.core.receipting import LocksmithReceiptor
@@ -66,6 +66,11 @@ class IpexHandler(ipexing.IpexHandler):
     def handle(self, serder, attachments=None, nests=None, sscs=None):
         if serder.pre not in self.hby.prefixes:
             super().handle(serder, attachments=attachments, nests=nests, sscs=sscs)
+        elif serder.route in ('/ipex/admit', '/ipex/spurn'):
+            # keripy clears auxiliary rounds in handle(), which is skipped above for our own replies.
+            prior = self.hby.db.exns.get(keys=(serder.ked.get('p', ''),))
+            if prior is not None and prior.ked.get('r') == '/ipex/grant':
+                auxing.clearAuxiliary(self.hby, prior)
         if self.signals is not None:
             self.signals.emit_doer_event('Ipex', 'saved', {'said': serder.said})
 
@@ -1274,12 +1279,24 @@ class SendIpexDoer(credentialing.CredentialUpdateDoer):
                 if pre == self.hab.pre:
                     continue  # Its complete introduction was already sent above.
                 stream.extend(self.hab.replay(pre=pre, gvrsn=kering.Vrsn_2_0))
+            if self.serder.route == '/ipex/admit':
+                # The issuer must see the holder's DHKE reply before the Admit closes its Grant.
+                for reply in auxiliary.saved_replies(self.vault, self.serder.sad.get('p', '')):
+                    stream.extend(reply)
             stream.extend(exchanging.serializeMessage(self.vault.hby, self.said))
+            if auxiliary.issuer_applicable(self.vault, self.hab, self.serder):
+                try:
+                    # Same delivery as the Grant, after it, so the holder parses the Grant first.
+                    stream.extend(auxiliary.issuer_query(self.vault, self.hab, self.serder))
+                except kering.ValidationError:
+                    logger.exception('DHKE query was not added to the Grant delivery')
             yield from deliver(self, self.vault, self.hab, self.serder.sad['ri'], stream,
                                reply=self.serder.route not in ('/ipex/admit', '/ipex/spurn'),
                                timeout=self.Timeout)
             record.status = 'submitted'
             self.vault.db.outbox.pin((self.said,), record)
+            if self.serder.route == '/ipex/admit':
+                auxiliary.mark_replies_sent(self.vault, self.serder.sad.get('p', ''))
             self.vault.signals.emit_doer_event('Ipex', 'transport_submitted', {'said': self.said})
         except (OSError, httping.HTTPException, kering.KeriError, ValueError) as ex:
             if record is not None and self.vault.db.opened:
