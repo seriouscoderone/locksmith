@@ -69,8 +69,15 @@ def test_grant_without_registry_proof_waits_then_completes(ipex_vaults):
 
 def test_grant_without_registry_proof_expires_after_300_seconds(ipex_vaults, monkeypatch):
     receiver, reg, rip, issued, grant = _proofless_grant(ipex_vaults, 'expire')
-    later = helping.nowUTC() + _td(seconds=301)
-    monkeypatch.setattr(helping, 'nowUTC', lambda: later)
+    assert receiver.hby.db.epse.get((grant.said,)) is not None
+    assert grant.said in receiver.vault.auxiliary.grants
+    start = helping.nowUTC()
+    clock = [start]
+    monkeypatch.setattr(helping, 'nowUTC', lambda: clock[0])
+    clock[0] = start + _td(seconds=200)
+    _retry_ipex(receiver.vault)
+    assert receiver.hby.db.epse.get((grant.said,)) is not None
+    clock[0] = start + _td(seconds=301)
     _retry_ipex(receiver.vault)
     assert receiver.hby.db.epse.get((grant.said,)) is None
     assert not receiver.vault.exc.complete(grant.said)
