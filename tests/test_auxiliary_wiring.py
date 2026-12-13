@@ -34,3 +34,44 @@ def test_kerifoundation_plugin_modules_import_cold():
         result = subprocess.run([sys.executable, '-c', f'import {module}'],
                                 capture_output=True, text=True, env=env)
         assert result.returncode == 0, result.stderr
+
+
+from datetime import timedelta as _td
+
+from keri import kering
+from keri.help import helping
+
+from locksmith.core import ipexing
+from test_keri_v2_compat import _deliver_ipex, _ipex_fixture, _ipex_status, _retry_ipex
+
+
+def _proofless_grant(ipex_vaults, prefix):
+    from keri.acdc import ipexing as native
+    sender, receiver = ipex_vaults(f'{prefix}-sender'), ipex_vaults(f'{prefix}-receiver')
+    issuer, holder, reg, rip, issued, credential, proof = _ipex_fixture(sender, receiver)
+    grant, atc = native.grant(issuer, holder.pre, 'Grant', proof)
+    _deliver_ipex(receiver.vault, issuer.replay(gvrsn=kering.Vrsn_2_0))
+    # The holder has no TEL yet, so the Grant cannot be verified on arrival.
+    _deliver_ipex(receiver.vault, ipexing.prepare(sender.vault, issuer, grant, atc))
+    return receiver, reg, rip, issued, grant
+
+
+def test_grant_without_registry_proof_waits_then_completes(ipex_vaults):
+    receiver, reg, rip, issued, grant = _proofless_grant(ipex_vaults, 'wait')
+    assert _ipex_status(receiver.vault, grant.said) == 'pending_verification'
+    assert grant.said in receiver.vault.auxiliary.grants
+    receiver.vault.rgy.store.accept(reg.regk, 0, rip)
+    receiver.vault.rgy.store.accept(reg.regk, 1, issued)
+    _retry_ipex(receiver.vault)
+    assert receiver.vault.exc.complete(grant.said)
+    assert grant.said not in receiver.vault.auxiliary.grants
+
+
+def test_grant_without_registry_proof_expires_after_300_seconds(ipex_vaults, monkeypatch):
+    receiver, reg, rip, issued, grant = _proofless_grant(ipex_vaults, 'expire')
+    later = helping.nowUTC() + _td(seconds=301)
+    monkeypatch.setattr(helping, 'nowUTC', lambda: later)
+    _retry_ipex(receiver.vault)
+    assert receiver.hby.db.epse.get((grant.said,)) is None
+    assert not receiver.vault.exc.complete(grant.said)
+    assert grant.said not in receiver.vault.auxiliary.grants
