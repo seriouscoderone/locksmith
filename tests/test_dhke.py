@@ -15,6 +15,7 @@ from keri.app import habbing
 from keri.core import Blinder, Diger, Encrypter, Number, Salter, SerderKERI
 from keri.core.signing import Matter, MtrDex
 from keri.help import helping
+from keri.peer import exchanging
 
 from locksmith.core import auxiliary, credentialing, dhke, ipexing, signals
 from locksmith.db.basing import DhkeRound, LocksmithBaser
@@ -213,12 +214,21 @@ def test_group_holder_gets_no_round(ipex_vaults, monkeypatch):
     grant = prepared_grant(pair)
     from keri.app.habbing import GroupHab
     replies = []
-    monkeypatch.setattr(auxiliary.auxing, 'dhkeReply', lambda *args, **kwa: replies.append(args))
-    monkeypatch.setattr(pair.receiver.hby, 'habByPre',
-                        lambda pre: GroupHab.__new__(GroupHab) if pre == pair.holder.pre else None)
-    _query_to_holder(pair, grant)
+    real_reply = auxiliary.auxing.dhkeReply
+
+    def spy(*args, **kwa):
+        replies.append(args)
+        return real_reply(*args, **kwa)
+    monkeypatch.setattr(auxiliary.auxing, 'dhkeReply', spy)
+    with monkeypatch.context() as patch:
+        patch.setattr(pair.receiver.hby, 'habByPre',
+                      lambda pre: GroupHab.__new__(GroupHab) if pre == pair.holder.pre else None)
+        stream = _query_to_holder(pair, grant)
     assert replies == []                      # the group check returned before any reply was built
     assert _holder_round(pair, grant) is None
+    # Positive control: the same query, delivered again once the holder is not a group, is answered.
+    _deliver_ipex(pair.receiver.vault, stream)
+    assert len(replies) == 1 and _holder_round(pair, grant).reply
 
 
 def test_ed25519_dh_keys_get_no_round(ipex_vaults, monkeypatch, caplog):
@@ -1650,3 +1660,30 @@ def test_reply_for_a_replaced_issuer_round_is_ignored(ipex_vaults, monkeypatch):
     _deliver_ipex(pair.sender.vault, _holder_round(pair, grant).reply.encode())
     after = pair.sender.vault.db.dhke.get(keys)
     assert after.sk_cipher == record.sk_cipher and after.salt == ''
+
+
+def test_grant_with_two_registries_establishes_a_salt_for_each(ipex_vaults, monkeypatch):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'tworeg')
+    chained = _issue(pair.sender, pair.schema, pair.holder, attributes={'LEI': 'CHAINED-VALUE'},
+                     edges={'authority': {'n': pair.said, 's': pair.schema.said, 'o': 'NI2I'}})
+    regk = credentialing.credential(pair.sender.vault, chained)['sad']['rd']
+    for sn in (0, 1):
+        pair.receiver.vault.rgy.store.accept(regk, sn, pair.sender.vault.rgy.store.seqEvent(regk, sn))
+    grant, atc = ipexing.grant(pair.sender.vault, pair.issuer, chained, pair.holder.pre)
+    ipexing.submit(pair.sender.vault, pair.issuer, grant, atc)
+    network.run(pair.sender)
+    nests = exchanging.loadParsedNestedSubstreams(pair.sender.hby, grant.said)
+    assert auxiliary.dhke_registries(grant, nests) == sorted([regk, pair.regk])
+    xid = auxiliary.exchange_id(grant)
+    held = {key: pair.receiver.vault.db.dhke.get((key, xid, auxiliary.ISSUEE)) for key in (regk, pair.regk)}
+    assert all(record.salt and record.reply for record in held.values())
+    assert held[regk].reply == held[pair.regk].reply                 # one reply covers both
+    _accept(pair, grant, network)
+    salts = {}
+    for key in (regk, pair.regk):
+        issuer = pair.sender.vault.db.dhke.get((key, xid, auxiliary.ISSUER))
+        assert issuer.salt and not issuer.sk_cipher
+        salts[key] = auxiliary.open_salt(pair.sender.vault, issuer.salt).qb64
+        assert salts[key] == auxiliary.open_salt(pair.receiver.vault, held[key].salt).qb64
+    assert salts[regk] != salts[pair.regk]                           # a fresh key pair per registry
