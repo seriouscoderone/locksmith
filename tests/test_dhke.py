@@ -1,14 +1,19 @@
 """Locksmith /ipex/dhke: store, key agreement, hooks, doer and end-to-end revocation."""
 import logging
+from contextlib import closing
+from datetime import timedelta
+from unittest.mock import Mock
 
 import pysodium
 import pytest
 from hio.base import doing as _d
 from keri import kering
+from keri.acdc import Regery, acdcmap, blindate, dhkeQuery, grant as ipexGrant, loadHandlers, regcept
 from keri.app import habbing
-from keri.core import Blinder, Diger, Number, Salter
+from keri.core import Blinder, Diger, Encrypter, Number, Salter
+from keri.help import helping
 
-from locksmith.core import auxiliary, credentialing, ipexing
+from locksmith.core import auxiliary
 from locksmith.core import credentialing as _cred
 from locksmith.db.basing import DhkeRound, LocksmithBaser
 from dhke_harness import Network, issued_pair, prepared_grant
@@ -1011,74 +1016,107 @@ def test_deleting_keeps_salts_another_accepted_credential_uses(ipex_vaults, monk
     assert auxiliary.issuee_rounds(pair.receiver.vault, pair.regk, pair.issuer.pre)
 
 
-from contextlib import closing as _closing
-from unittest.mock import Mock as _Mock
+def _keripy_issuer(hby, rgy, holder, ax=None):
+    """A plain keripy issuer: its registry inception anchored, and a Grant sent before sn=1 exists."""
+    issuer = hby.makeHab(name='issuer')
+    issuer_aux = loadHandlers(hby, hby.exc, Mock(), rgy=rgy)
+    rip = regcept(israid=issuer.pre)
+    acdc = acdcmap(israid=issuer.pre, iseaid=holder.pre, regid=rip.said,
+                   attribute=dict(d='', role='member'))
+    issuer.interact(data=[dict(i=rip.said, s='0', d=rip.said)])
+    grant, atc = ipexGrant(issuer, holder.pre, 'Issue', origin=acdc, ax=ax)
+    return issuer, issuer_aux, rip, acdc, grant, atc
 
 
-def test_variant_b_grant_from_keripy_issuer_is_accepted(ipex_vaults):
-    from keri.acdc import Regery, acdcmap, blindate, dhkeQuery, grant as ipexGrant, loadHandlers, regcept
-    from keri.core import Blinder, Encrypter
-    holder_app = ipex_vaults('vb-holder')
+@pytest.mark.parametrize('ax', [None, [True]], ids=['plain', 'ax'])
+def test_variant_b_grant_from_keripy_issuer_is_accepted(ipex_vaults, ax):
+    holder_app = ipex_vaults(f'vb-holder-{bool(ax)}')
+    vault = holder_app.vault
     holder = holder_app.hby.makeHab(name='holder')
-    with habbing.openHby(name='vb-issuer', temp=True, version=kering.Vrsn_2_0) as issuer_hby, \
-            _closing(Regery(hby=issuer_hby, name='vb-issuer', temp=True)) as issuer_rgy:
-        issuer = issuer_hby.makeHab(name='issuer')
-        issuer_aux = loadHandlers(issuer_hby, issuer_hby.exc, _Mock(), rgy=issuer_rgy)
-        rip = regcept(israid=issuer.pre)
-        acdc = acdcmap(israid=issuer.pre, iseaid=holder.pre, regid=rip.said,
-                       attribute=dict(d='', role='member'))
-        issuer.interact(data=[dict(i=rip.said, s='0', d=rip.said)])
-        grant, atc = ipexGrant(issuer, holder.pre, 'Issue', origin=acdc)
+    with habbing.openHby(name=f'vb-issuer-{bool(ax)}', temp=True, version=kering.Vrsn_2_0) as issuer_hby, \
+            closing(Regery(hby=issuer_hby, name=issuer_hby.name, temp=True)) as issuer_rgy:
+        issuer, issuer_aux, rip, acdc, grant, atc = _keripy_issuer(issuer_hby, issuer_rgy, holder, ax)
         issuer_hby.psr.parse(ims=bytearray(holder.replay(gvrsn=kering.Vrsn_2_0)))
-        _deliver_ipex(holder_app.vault, issuer.replay(gvrsn=kering.Vrsn_2_0))
+        _deliver_ipex(vault, issuer.replay(gvrsn=kering.Vrsn_2_0))
         issuer_rgy.store.accept(rip.said, 0, rip)
         issuer_hby.psr.parseOneBare(ims=bytearray(grant.raw) + atc, framed=False)
-        _deliver_ipex(holder_app.vault, bytes(grant.raw) + bytes(atc))
-        assert grant.said in holder_app.vault.auxiliary.grants          # escrowed, no proof yet
+        _deliver_ipex(vault, bytes(grant.raw) + bytes(atc))
+        assert grant.said in vault.auxiliary.grants          # escrowed, no proof yet
+        # With AX, escrow keeps the issuer's source seal (ests); the retry must re-verify it.
+        assert bool(list(vault.hby.db.ests.getTopItemIter(keys=(grant.said, '')))) is bool(ax)
+
+        def upkeep_pass():
+            # What each DhkeDoer pass runs. No try raises here, so backoff never applies and
+            # every call goes through the (registry updates, issuee rounds) change detection.
+            vault.dhke.finish_pending_grants()
+            if grant.said in vault.dhke.pending_heads:
+                assert vault.dhke.pending_heads[grant.said][1:] == (0, None)
+
+        upkeep_pass()
+        assert not vault.exc.complete(grant.said)            # no salt, no sn=1
 
         public, private = pysodium.crypto_box_keypair()
         query, qatc = dhkeQuery(issuer, grant, {rip.said: Encrypter(raw=public)})
-        _deliver_ipex(holder_app.vault, bytes(query.raw) + bytes(qatc))
-        held = holder_app.vault.db.dhke.get((rip.said, grant.said, auxiliary.ISSUEE))
+        _deliver_ipex(vault, bytes(query.raw) + bytes(qatc))
+        held = vault.db.dhke.get((rip.said, grant.said, auxiliary.ISSUEE))
         assert held is not None and held.reply
         issuer_hby.psr.parseOneBare(ims=bytearray(held.reply.encode()), framed=False)
         reply, _ = issuer_aux.replies[(grant.said, '/ipex/dhke')]
-        salt = auxiliary.derive_salt(reply.ked['a']['pk'][rip.said], private)
+        upkeep_pass()
+        assert not vault.exc.complete(grant.said)            # salt, but no sn=1 yet
 
+        # keripy's reference KDF (test_auxing.py), inline so a symmetric derive_salt bug cannot hide.
+        shared = pysodium.crypto_box_beforenm(Encrypter(qb64=reply.ked['a']['pk'][rip.said]).raw, private)
+        salt = Salter(raw=shared[:16])
         issued = Blinder.blind(salt=salt.qb64, sn=1, acdc=acdc.said, state='issued')
         bup = blindate(regid=rip.said, prior=rip.said, blid=issued.said, sn=1)
         issuer.interact(data=[dict(i=rip.said, s='1', d=bup.said)])
-        _deliver_ipex(holder_app.vault, issuer.replay(gvrsn=kering.Vrsn_2_0))
-        holder_app.vault.rgy.store.accept(rip.said, 0, rip)
-        holder_app.vault.rgy.store.accept(rip.said, 1, bup)
-        holder_app.vault.dhke.finish_pending_grants()
-        assert holder_app.vault.exc.complete(grant.said)
-        admit, _ = ipexing.admit(holder_app.vault, holder, grant.said)
-        assert holder_app.vault.exc.complete(admit.said)
-        assert credentialing.credential(holder_app.vault, acdc.said)['status']['et'] == 'issued'
+        _deliver_ipex(vault, issuer.replay(gvrsn=kering.Vrsn_2_0))
+        vault.rgy.store.accept(rip.said, 0, rip)
+        vault.rgy.store.accept(rip.said, 1, bup)
+        upkeep_pass()                                        # the new TEL head changes the heads
+        assert vault.exc.complete(grant.said)
+        assert vault.hby.db.epse.get(keys=(grant.said,)) is None
+        assert grant.said not in vault.auxiliary.grants
+
+        sn = holder.kever.sn
+        admit, admit_atc = _ipexing.admit(vault, holder, grant.said)
+        assert vault.exc.complete(admit.said)
+        assert holder.kever.sn == sn + bool(ax)              # an AX Grant makes admit anchor the Admit
+        assert _cred.credential(vault, acdc.said)['status']['et'] == 'issued'
+
+        # The keripy issuer accepts the Admit once its own Grant has the proof (as test_auxing.py does).
+        issuer_rgy.store.accept(rip.said, 1, bup)
+        issuer_aux.retryGrant(grant, blinders=[issued])
+        assert issuer_hby.db.exns.get(keys=(grant.said,)) is not None
+        issuer_hby.psr.parse(ims=bytearray(holder.replay(gvrsn=kering.Vrsn_2_0)))
+        issuer_hby.psr.parseOneBare(ims=bytearray(admit.raw) + admit_atc, framed=False)
+        assert issuer_hby.db.exns.get(keys=(admit.said,)) is not None
+        assert issuer_hby.db.erpy.get(keys=(grant.said,)).qb64 == admit.said
 
 
 def test_variant_b_grant_expires_without_proof(ipex_vaults, monkeypatch):
-    from datetime import timedelta
-    from keri.acdc import Regery, acdcmap, grant as ipexGrant, loadHandlers, regcept
-    from keri.help import helping
+    clock = [helping.nowUTC()]
+    start = clock[0]
+    monkeypatch.setattr(helping, 'nowUTC', lambda: clock[0])
     holder_app = ipex_vaults('vbx-holder')
+    vault = holder_app.vault
     holder = holder_app.hby.makeHab(name='holder')
     with habbing.openHby(name='vbx-issuer', temp=True, version=kering.Vrsn_2_0) as issuer_hby, \
-            _closing(Regery(hby=issuer_hby, name='vbx-issuer', temp=True)) as issuer_rgy:
-        issuer = issuer_hby.makeHab(name='issuer')
-        loadHandlers(issuer_hby, issuer_hby.exc, _Mock(), rgy=issuer_rgy)
-        rip = regcept(israid=issuer.pre)
-        acdc = acdcmap(israid=issuer.pre, iseaid=holder.pre, regid=rip.said,
-                       attribute=dict(d='', role='member'))
-        issuer.interact(data=[dict(i=rip.said, s='0', d=rip.said)])
-        grant, atc = ipexGrant(issuer, holder.pre, 'Issue', origin=acdc)
-        _deliver_ipex(holder_app.vault, issuer.replay(gvrsn=kering.Vrsn_2_0))
-        _deliver_ipex(holder_app.vault, bytes(grant.raw) + bytes(atc))
-        assert grant.said in holder_app.vault.auxiliary.grants
-        assert holder_app.hby.db.epse.get(keys=(grant.said,)) is not None
-        later = helping.nowUTC() + timedelta(seconds=301)
-        monkeypatch.setattr(helping, 'nowUTC', lambda: later)
-        _retry_ipex(holder_app.vault)
-        assert grant.said not in holder_app.vault.auxiliary.grants
-        assert holder_app.hby.db.epse.get(keys=(grant.said,)) is None
+            closing(Regery(hby=issuer_hby, name=issuer_hby.name, temp=True)) as issuer_rgy:
+        issuer, _, _, _, grant, atc = _keripy_issuer(issuer_hby, issuer_rgy, holder)
+        _deliver_ipex(vault, issuer.replay(gvrsn=kering.Vrsn_2_0))
+        _deliver_ipex(vault, bytes(grant.raw) + bytes(atc))
+        assert grant.said in vault.auxiliary.grants
+        assert vault.hby.db.epse.get(keys=(grant.said,)) is not None
+
+        # Past keripy's generic TimeoutPSE (10 s) but inside the 300 s grantProofTimeout.
+        clock[0] = start + timedelta(seconds=299)
+        _retry_ipex(vault)
+        assert grant.said in vault.auxiliary.grants
+        assert vault.hby.db.epse.get(keys=(grant.said,)) is not None
+
+        clock[0] = start + timedelta(seconds=301)
+        _retry_ipex(vault)
+        assert grant.said not in vault.auxiliary.grants
+        assert vault.hby.db.epse.get(keys=(grant.said,)) is None
