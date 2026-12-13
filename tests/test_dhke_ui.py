@@ -1,4 +1,9 @@
 """DHKE user interface states."""
+from types import SimpleNamespace
+
+from keri import kering
+from keri.app import habbing
+from keri.core import Salter
 from PySide6.QtWidgets import QLabel, QWidget
 
 from locksmith.core import auxiliary, credentialing, ipexing
@@ -7,8 +12,10 @@ from locksmith.ui.vault.credentials.issued.revoke import RevokeCredentialDialog
 from locksmith.ui.vault.credentials.issued.view import ViewIssuedCredentialDialog
 from locksmith.ui.vault.credentials.received.accept_grant import AcceptGrantDialog
 from locksmith.ui.vault.credentials.received.list import ReceivedCredentialsListPage
+from locksmith.db.basing import DhkeRound, LocksmithBaser
 from dhke_harness import Network, issued_pair, prepared_grant
 from test_credentialing import _issue
+from test_dhke import _accept, _run, _send_grant, fast_dhke as fast_dhke
 from test_keri_v2_compat import _deliver_ipex, ipex_vaults as ipex_vaults
 
 NOTE = "This issuer doesn't support revocation visibility"
@@ -125,8 +132,103 @@ def test_view_dialogs_show_status_detail_and_key_exchange(ipex_vaults, monkeypat
     assert not any(text.startswith('Key exchange:') for text in _all_labels(received))
 
 
-def test_received_list_refreshes_on_dhke_event():
-    assert ('Dhke', 'established') in ReceivedCredentialsListPage.inventory_events
+def test_received_list_refreshes_only_on_holder_dhke_events(qapp):
+    window = QWidget()
+    window.app = SimpleNamespace()
+    page = ReceivedCredentialsListPage(window)
+    refreshed = []
+    page._refresh_rows = lambda **kwa: refreshed.append(True)
+    page._on_doer_event('Dhke', 'established', {'xid': 'Exid', 'role': 'issuer'})
+    assert refreshed == []
+    page._on_doer_event('Dhke', 'established', {'grant': 'Egrant', 'role': 'issuee'})
+    assert refreshed == [True]
+
+
+def test_view_shows_not_completed_once_cleanup_closes_an_unanswered_round(ipex_vaults, monkeypatch, qapp):
+    pair = issued_pair(ipex_vaults, Network(monkeypatch), 'ui-closed')
+    grant = prepared_grant(pair)
+    views = []  # kept referenced until teardown; see test_view_dialogs_show_status_detail_and_key_exchange
+
+    def key_exchange():
+        dialog = ViewIssuedCredentialDialog('', pair.sender, pair.said)
+        views.append(dialog)
+        return [text for text in _all_labels(dialog) if text.startswith('Key exchange:')]
+    auxiliary.issuer_query(pair.sender.vault, pair.issuer, grant)    # the holder never replies
+    assert key_exchange() == ['Key exchange: pending']
+    monkeypatch.setattr(ipexing, 'expiry_error', lambda vault, exn: 'This exchange has expired.')
+    pair.sender.vault.dhke.cleanup()
+    record = pair.sender.vault.db.dhke.get((pair.regk, auxiliary.exchange_id(grant), auxiliary.ISSUER))
+    assert record.sk_cipher == '' and record.salt == ''
+    assert auxiliary.issuer_dhke_state(pair.sender.vault, pair.regk) == 'not completed'
+    assert key_exchange() == ['Key exchange: not completed']
+
+
+def test_regrant_after_spurn_without_key_exchange_warns(ipex_vaults, monkeypatch, qapp, fast_dhke):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'ui-regrant')
+    first = _send_grant(pair, network)
+    _run(network, pair.receiver, pair.sender)           # reply delivered by DhkeDoer
+    assert auxiliary.issuer_dhke_state(pair.sender.vault, pair.regk) == 'complete'
+    ipexing.respond(pair.receiver.vault, first.said, 'Spurn')
+    _run(network, pair.receiver, pair.sender)
+    assert auxiliary.issuee_rounds(pair.receiver.vault, pair.regk, pair.issuer.pre) == []   # pruned
+    # The holder answers no more key exchange, like a wallet without DHKE.
+    monkeypatch.setattr(auxiliary.LocksmithAuxiliaryHandler, '_answer', lambda self, query, keys: None)
+    second = _send_grant(pair, network)
+    _accept(pair, second, network)
+    assert auxiliary.issuer_salt(pair.sender.vault, pair.regk) is None   # not the spurned Grant's salt
+    assert auxiliary.issuer_dhke_state(pair.sender.vault, pair.regk) == 'not completed'
+    dialog = RevokeCredentialDialog(pair.sender, pair.said, 'Example credential')
+    dialog.show()
+    assert any('will not see this revocation' in text for text in _labels(dialog))
+    assert dialog.revoke_button.isEnabled()
+
+
+def test_issuer_state_follows_the_round_issuer_salt_uses(monkeypatch):
+    with habbing.openHby(name='dhke-ui-state', temp=True, version=kering.Vrsn_2_0) as hby:
+        db = LocksmithBaser(name='dhke-ui-state', temp=True)
+        try:
+            vault = SimpleNamespace(db=db, hby=hby)
+            admitted = set()
+            monkeypatch.setattr(auxiliary, 'admitted', lambda vault, said: said in admitted)
+            old = Salter()
+
+            def put(grant, dt, **kwa):
+                db.dhke.pin(('Ereg', grant, 'issuer'), DhkeRound(role='issuer', grant=grant, peer='Eh', dt=dt, **kwa))
+            put('Eold', '2026-12-12T10:00:00.000000+00:00', salt=old.qb64,
+                established_at='2026-12-12T10:01:00.000000+00:00')
+            assert auxiliary.issuer_dhke_state(vault, 'Ereg') == 'complete'
+            put('Enew', '2026-12-12T11:00:00.000000+00:00', sk_cipher='Oopen')
+            assert auxiliary.issuer_salt(vault, 'Ereg').qb64 == old.qb64
+            assert auxiliary.issuer_dhke_state(vault, 'Ereg') == 'pending'   # a newer round may replace it
+            admitted.add('Eold')
+            put('Enew', '2026-12-12T11:00:00.000000+00:00')                 # closed without a salt
+            assert auxiliary.issuer_dhke_state(vault, 'Ereg') == 'complete'
+            admitted.clear()
+            admitted.add('Enew')                                             # the old Grant was not admitted
+            assert auxiliary.issuer_salt(vault, 'Ereg') is None
+            assert auxiliary.issuer_dhke_state(vault, 'Ereg') == 'not completed'
+        finally:
+            db.close()
+
+
+def test_accept_dialog_passes_its_parsed_nests(ipex_vaults, monkeypatch, qapp):
+    pair = issued_pair(ipex_vaults, Network(monkeypatch), 'ui-nests')
+    grant = prepared_grant(pair)
+    real, seen = auxiliary.holder_dhke_state, []
+
+    def spy(vault, grant, **kwa):
+        seen.append(kwa.get('nests'))
+        return real(vault, grant, **kwa)
+    monkeypatch.setattr(auxiliary, 'holder_dhke_state', spy)
+    dialog = AcceptGrantDialog(app=pair.receiver, parent=QWidget(), grant_said=grant.said, save=False)
+    assert seen == [dialog.nests]
+    nests = dialog.nests
+
+    def reparse(*args, **kwa):
+        raise AssertionError('nests parsed again')
+    monkeypatch.setattr(auxiliary.exchanging, 'loadParsedNestedSubstreams', reparse)
+    assert real(pair.receiver.vault, grant, nests=nests) == 'none'
 
 
 def test_issuer_state_and_revoke_warning(ipex_vaults, monkeypatch, qapp):

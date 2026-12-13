@@ -87,17 +87,26 @@ def admitted(vault, grant_said):
     return answer is not None and answer.route == '/ipex/admit'
 
 
-def issuer_salt(vault, regk):
-    """The shared salt from this wallet's newest established issuer round, or None.
+def issuer_choice(vault, regk):
+    """(the established issuer round whose salt revocation uses, or None; every issuer round).
 
-    Rounds whose Grant was admitted come first: the holder may have pruned the round of
-    a newer Grant it spurned, so only an admitted Grant's salt is sure to be kept.
+    The holder may prune the round of a Grant it spurned, so once any Grant for the registry
+    has been admitted, only the newest established round of an admitted Grant counts. Before
+    any Admit, the newest established round counts. Only Grants with a round are known here:
+    a Grant sent by file has no round and cannot block the fallback.
     """
-    established = [record for _, record in rounds(vault, regk, ISSUER) if record.salt]
-    if not established:
-        return None
-    preferred = [record for record in established if admitted(vault, record.grant)] or established
-    return open_salt(vault, max(preferred, key=lambda record: record.established_at).salt)
+    issued = [record for _, record in rounds(vault, regk, ISSUER)]
+    established = [record for record in issued if record.salt]
+    accepted = {record.grant for record in issued if admitted(vault, record.grant)}
+    if accepted:
+        established = [record for record in established if record.grant in accepted]
+    return max(established, key=lambda record: record.established_at, default=None), issued
+
+
+def issuer_salt(vault, regk):
+    """The shared salt of the round ``issuer_choice`` picks, or None."""
+    chosen, _ = issuer_choice(vault, regk)
+    return open_salt(vault, chosen.salt) if chosen is not None else None
 
 
 def nest_proofs(nest):
@@ -230,13 +239,15 @@ def grant_blinders(vault, grant):
     return proofs
 
 
-def holder_dhke_state(vault, grant):
+def holder_dhke_state(vault, grant, *, nests=None):
     """'established' if every DHKE registry of this incoming Grant has a holder round,
     'none' if it should have and does not, 'not_applicable' otherwise.
 
-    Only rounds answered for the Grant's sender count, as in issuee_rounds.
+    Only rounds answered for the Grant's sender count, as in issuee_rounds. ``nests`` are
+    the Grant's parsed substreams, when the caller has them already.
     """
-    nests = exchanging.loadParsedNestedSubstreams(vault.hby, grant.said)
+    if nests is None:
+        nests = exchanging.loadParsedNestedSubstreams(vault.hby, grant.said)
     regks = dhke_registries(grant, nests)
     origins = grant.sad.get('a', {}).get('o') or []
     origin = next((nest.serder for nest in nests if origins and nest.serder.said == origins[0]), None)
@@ -253,12 +264,18 @@ def holder_dhke_state(vault, grant):
 
 
 def issuer_dhke_state(vault, regk):
-    """'complete' once any issuer round for the registry has a salt, 'pending' while
-    rounds await a reply, 'not started' without rounds."""
-    issued = [record for _, record in rounds(vault, regk, ISSUER)]
-    if any(record.salt for record in issued):
+    """The registry's key-exchange state, consistent with the salt ``issuer_salt`` uses.
+
+    'pending' while a round newer than the chosen one is still open (or any round is open
+    and none is chosen), 'complete' when a salt is chosen, 'not completed' when every round
+    closed without a usable salt, and 'not started' without rounds.
+    """
+    chosen, issued = issuer_choice(vault, regk)
+    if any(record.sk_cipher and (chosen is None or record.dt > chosen.dt) for record in issued):
+        return 'pending'
+    if chosen is not None:
         return 'complete'
-    return 'pending' if issued else 'not started'
+    return 'not completed' if issued else 'not started'
 
 
 def forget_issuee_rounds(vault, regk, issuer):

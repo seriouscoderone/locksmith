@@ -214,7 +214,7 @@ class AcceptGrantDialog(LocksmithDialog):
         self.dhke_notice.setWordWrap(True)
         self.dhke_notice.setStyleSheet(f'color: {colors.WARNING_TEXT};')
         self.dhke_notice.setVisible(not self.save and grant is not None
-                                    and auxiliary.holder_dhke_state(self.vault, grant) == 'none')
+                                    and auxiliary.holder_dhke_state(self.vault, grant, nests=self.nests) == 'none')
         layout.addWidget(self.dhke_notice)
         if not self.schema or self.authentication == 'unverified':
             warning = QLabel('Load the schema before adding this credential.' if not self.schema else

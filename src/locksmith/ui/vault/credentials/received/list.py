@@ -41,7 +41,6 @@ class ReceivedCredentialsListPage(CredentialInventoryPage):
         ('Ipex', 'accepted'),
         ('ReceiveCredentialDoer', 'credential_received'),
         ('DeleteReceivedCredential', 'credential_deleted'),
-        ('Dhke', 'established'),
     }
 
     def __init__(self, parent: "VaultPage" = None):
@@ -139,6 +138,14 @@ class ReceivedCredentialsListPage(CredentialInventoryPage):
         self.setTabOrder(self.request_credential, self.request_presentation)
 
         logger.info("ReceivedCredentialsListPage initialized with table widget")
+
+    def _on_doer_event(self, name, event, data):
+        # Only a holder round can change a received credential's revocation status.
+        if (name, event) == ('Dhke', 'established'):
+            if data.get('role') == 'issuee':
+                self._refresh_rows()
+            return
+        super()._on_doer_event(name, event, data)
 
     def _load_rows(self, *, reset_page=False):
         """
