@@ -152,9 +152,6 @@ class Vault(doing.DoDoer):
 
         # Load protocol handlers
         grouping.loadHandlers(exc=self.exc, mux=self.mux)
-        for verb in ('apply', 'offer', 'agree', 'grant', 'admit', 'spurn'):
-            self.exc.addHandler(ipexing.IpexHandler(f'/ipex/{verb}', hby, self.notifier, rgy,
-                                                  signals=self.signals))
         challenging.loadHandlers(db=self.hby.db, exc=self.exc, notifier=self.notifier)
 
         # KEL and credential verification
@@ -163,6 +160,8 @@ class Vault(doing.DoDoer):
                                   cues=self.cues, kramer=self.kramer, exc=self.exc)
         self.kramer.cues = self.kram_cues
         self.kvy.registerReplyRoutes(router=self.rvy.rtr)
+        # IPEX verbs plus keripy's auxiliary handler on hby.kvy and this vault's Kevery.
+        ipexing.load_ipex_handlers(self)
 
         watchmen = Watchmen(hby=hby, tock=15.0)
         kva = KeyStateVarianceAuthority(hby=hby, notifier=self.notifier, cues=watchmen.cues)

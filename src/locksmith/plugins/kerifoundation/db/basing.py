@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+import keri.core  # noqa: F401 - keripy 1c9e8cb6: keri.db imports keri.core at module level
 from keri.db import dbing, koming
 
 

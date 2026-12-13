@@ -19,6 +19,7 @@ from keri.help import helping
 from keri.peer import exchanging
 
 from locksmith.core import credentialing
+from locksmith.core.auxiliary import LocksmithAuxiliaryHandler
 from locksmith.core.messaging import delivery_route, receiving_ready
 from locksmith.core.receipting import LocksmithReceiptor
 from locksmith.db.basing import AcceptedCredential, CredentialRequest, GrantReceipt, IpexSubmission, PresentationProof
@@ -67,6 +68,30 @@ class IpexHandler(ipexing.IpexHandler):
             super().handle(serder, attachments=attachments, nests=nests, sscs=sscs)
         if self.signals is not None:
             self.signals.emit_doer_event('Ipex', 'saved', {'said': serder.said})
+
+
+def load_ipex_handlers(vault):
+    """Add the IPEX verb handlers and keripy's auxiliary handler to one vault.
+
+    Native admit (keripy #1800) requires an AuxiliaryHandler on ``hby.kvy.queryHandler``
+    with ``.exc`` set. Mailbox frames are parsed by the vault's own Kevery and Revery, so
+    the same handler is registered there too. Call after ``vault.kvy`` exists.
+    """
+    hby, exc = vault.hby, vault.exc
+    handlers = {}
+    for verb in ('apply', 'offer', 'agree', 'grant', 'admit', 'spurn'):
+        handlers[verb] = IpexHandler(f'/ipex/{verb}', hby, vault.notifier, vault.rgy,
+                                     signals=vault.signals)
+        exc.addHandler(handlers[verb])
+    aux = LocksmithAuxiliaryHandler(hby, vault=vault)
+    aux.registerRoutes(hby.kvy, hby.rvy.rtr)
+    kvy = getattr(vault, 'kvy', None)
+    if kvy is not None and kvy is not hby.kvy:
+        aux.registerRoutes(kvy, vault.rvy.rtr)
+    aux.exc = exc
+    handlers['grant'].auxiliary = aux
+    vault.auxiliary = aux
+    return aux
 
 
 class MissingRouteError(kering.ConfigurationError):

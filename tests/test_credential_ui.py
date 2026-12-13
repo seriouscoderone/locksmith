@@ -126,11 +126,10 @@ def wallet(qapp, mailbox_routes):
             signals = DoerSignalBridge()
             exc = exchanging.Exchanger(hby=hby, handlers=[])
             hby.kvy.exc = exc
-            for verb in ('apply', 'offer', 'agree', 'grant', 'admit', 'spurn'):
-                exc.addHandler(ipexing.IpexHandler(f'/ipex/{verb}', hby, notifier, rgy, signals=signals))
             queued = []
             vault = SimpleNamespace(hby=hby, rgy=rgy, db=db, org=organizing.Organizer(hby=hby),
                                     exc=exc, signals=signals, notifier=notifier, extend=queued.extend, doers=queued, kvy=hby.kvy)
+            ipexing.load_ipex_handlers(vault)
             vault.mbx = SimpleNamespace(parser=parsing.Parser(kvy=hby.kvy, exc=exc, version=kering.Vrsn_2_0))
             app = SimpleNamespace(hby=hby, vault=vault, queued=queued)
             return app
