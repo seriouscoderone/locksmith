@@ -328,6 +328,7 @@ class DhkeDoer(doing.DoDoer):
                 grant = pending.grant
                 if grant.sad.get('ri') not in self.vault.hby.prefixes:
                     continue
+                # keripy stores both shapes; see the keripy coupling notes in auxiliary.py.
                 acdcs = [nest['serder'] if isinstance(nest, Mapping) else nest.serder
                          for nest in pending.nests]
                 # keripy skips nests that are not ACDCs (auxing.vetAuxiliary).

@@ -1,4 +1,29 @@
-"""Locksmith's /ipex/dhke support: shared-salt store, key agreement and handler hooks."""
+"""Locksmith's /ipex/dhke support: shared-salt store, key agreement and handler hooks.
+
+keripy coupling. Beyond keripy's public DHKE builders and handler, this module and
+``dhke.py`` rely on these keripy internals, checked at the pinned commit 58853b38:
+
+- ``AuxiliaryHandler._grantForXid`` finds the live Grant a query answers (``_answer``).
+- ``AuxiliaryHandler.requests`` is keyed ``(xid, route)`` and holds ``(query, nests)``.
+  ``_rearm``, ``_establish`` and ``DhkeDoer._issuer`` read it.
+- ``AuxiliaryHandler.grants`` maps a Grant SAID to ``PendingGrant(grant, nests, deadline)``.
+  ``DhkeDoer`` reads ``.grant`` and ``.nests``. keripy stores those nests as ``asdict()``
+  dicts when the Grant arrives in a live parse (``Parser.msgProcess`` receives
+  ``asdict(exts)``), and as ``MsgParseDom`` objects when its escrow retry reloads them with
+  ``loadParsedNestedSubstreams``. Both shapes occur, so ``DhkeDoer`` reads either, as
+  keripy's own ``_grantContext`` does.
+- Re-arming after a restart relies on ``dhkeQuery`` storing the query it builds, through
+  ``_makeMessage`` and ``AuxiliaryHandler._storeRequest`` (``issuer_query``).
+- ``hby.db.epse`` (Grants escrowed for proof) and ``hby.db.erpy`` (the reply to each
+  exchange message).
+- ``exchange_id`` repeats keripy's private ``_grantXid``, without its SAID check.
+- The round store is read with ``LMDBer.getTopItemIter`` and ``getVal`` on the ``dhke.``
+  Komer's ``sdb``, and decoded with ``helping.datify`` as Komer does (``round_items``).
+
+Logging. keripy's ``ConversionError`` quotes corrupt key material, and Komer's decode
+error quotes the whole row. So on any path that can touch a secret, DHKE code never calls
+``logger.exception``; it logs a warning with ``type(ex).__name__`` only.
+"""
 import json
 import logging
 from collections.abc import Mapping
