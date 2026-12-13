@@ -310,35 +310,42 @@ def credentials(vault, received=None):
 
 
 def _accepted_registry(vault, said):
-    """The (registry, issuer) of an accepted credential, read from its retained Grant."""
+    """The (registry, issuer, Grant SAID) of an accepted credential, read from its retained Grant."""
     record = vault.db.accepted.get(keys=(said,))
     if record is None:
-        return None, None
+        return None, None, None
     for nest in exchanging.loadParsedNestedSubstreams(vault.hby, record.grant):
         if nest.serder.said == said:
-            return nest.serder.sad.get('rd'), nest.serder.sad.get('i')
-    return None, None
+            return nest.serder.sad.get('rd'), nest.serder.sad.get('i'), record.grant
+    return None, None, record.grant
 
 
 def delete_credential(vault, said, received=False):
     """Remove one wallet entry while retaining signed protocol history.
 
     Deleting a received credential also forgets its DHKE salts, unless another accepted
-    credential still uses the same registry. The deletion never depends on reading the
-    credential: if its Grant cannot be read, the salts are kept.
+    credential still uses the same registry. Only rounds of its own Grant or of a closed
+    Grant go: an open re-grant keeps its round, and cleanup prunes it if it closes unused.
+    Deleting an issued credential forgets the closed issuer rounds of its registry; an open
+    round keeps its private key until cleanup closes it. The deletion never depends on
+    DHKE: if the credential cannot be read, its rounds are kept.
     """
-    regk = issuer = None
-    if received:
-        try:
-            regk, issuer = _accepted_registry(vault, said)
-        except Exception:
-            logger.exception('Accepted credential %s could not be read; keeping its DHKE salts', said)
+    regk = issuer = grant_said = None
+    try:
+        if received:
+            regk, issuer, grant_said = _accepted_registry(vault, said)
+        elif (record := vault.db.issued.get(keys=(said,))) is not None:
+            regk = SerderACDC(raw=record.raw.encode()).regid
+    except Exception as ex:
+        logger.warning('Credential %s could not be read; keeping its DHKE rounds: %s', said, type(ex).__name__)
     store = vault.db.accepted if received else vault.db.issued
     removed = store.rem(keys=(said,))
-    if removed and regk and issuer:
+    if removed and regk:
         try:
-            if regk not in auxiliary.accepted_registries(vault):
-                auxiliary.forget_issuee_rounds(vault, regk, issuer)
+            if not received:
+                auxiliary.forget_issuer_rounds(vault, regk)
+            elif issuer and regk not in auxiliary.accepted_registries(vault):
+                auxiliary.forget_issuee_rounds(vault, regk, issuer, grant_said)
         except Exception as ex:
             # The credential is already deleted; DHKE cleanup is best effort. Type only.
             logger.warning('DHKE rounds of %s could not be forgotten: %s', said, type(ex).__name__)

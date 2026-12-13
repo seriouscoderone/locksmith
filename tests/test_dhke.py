@@ -1717,3 +1717,36 @@ def test_resent_grant_skips_the_query_once_its_rounds_are_closed(ipex_vaults, mo
     assert pair.sender.vault.db.outbox.get((grant.said,)).status == 'submitted'
     assert built == []
     assert 'DHKE query was not added' not in caplog.text
+
+
+def test_deleting_a_credential_keeps_the_round_of_an_open_regrant(ipex_vaults, monkeypatch):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'open-regrant')
+    first = _send_grant(pair, network)
+    _accept(pair, first, network)
+    second = _send_grant(pair, network)                  # answered by the holder, not admitted yet
+    assert _holder_round(pair, second) is not None
+    assert credentialing.delete_credential(pair.receiver.vault, pair.said, received=True)
+    assert _holder_round(pair, first) is None            # the deleted credential's own Grant
+    assert _holder_round(pair, second) is not None       # an open Grant: cleanup() decides later
+    _accept(pair, second, network)
+    _revoke_and_sync(pair)
+    assert credentialing.credential(pair.receiver.vault, pair.said)['status']['et'] == 'revoked'
+
+
+def test_deleting_an_issued_credential_forgets_its_closed_issuer_rounds(ipex_vaults, monkeypatch):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'issued-delete')
+    grant = _send_grant(pair, network)
+    _accept(pair, grant, network)
+    db = pair.sender.vault.db
+    assert _issuer_round(pair, grant).salt
+    still_open = (pair.regk, 'Eopenxid', auxiliary.ISSUER)
+    db.dhke.put(still_open, DhkeRound(role='issuer', grant='Eopengrant', peer=pair.holder.pre, sk_cipher='Oopen'))
+    other = ('Eotherreg', 'Eotherxid', auxiliary.ISSUER)
+    db.dhke.put(other, DhkeRound(role='issuer', grant='Eothergrant', peer=pair.holder.pre, salt=Salter().qb64))
+    assert credentialing.delete_credential(pair.sender.vault, pair.said)
+    assert db.issued.get((pair.said,)) is None
+    assert _issuer_round(pair, grant) is None            # closed, in the deleted credential's registry
+    assert db.dhke.get(still_open).sk_cipher == 'Oopen'  # open: cleanup() closes it first
+    assert db.dhke.get(other) is not None                # another registry

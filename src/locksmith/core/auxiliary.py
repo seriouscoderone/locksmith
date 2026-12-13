@@ -341,10 +341,26 @@ def issuer_dhke_state(vault, regk):
     return 'not completed' if issued else 'not started'
 
 
-def forget_issuee_rounds(vault, regk, issuer):
-    """Delete the holder rounds a deleted credential could have used."""
-    for keys, _ in issuee_rounds(vault, regk, issuer):
-        vault.db.dhke.rem(keys=keys)
+def forget_issuee_rounds(vault, regk, issuer, grant_said):
+    """Delete the holder rounds a deleted credential could have used.
+
+    Only rounds of its own Grant or of a closed Grant (one with an Admit or Spurn) go. An
+    open Grant, such as an answered re-grant, keeps its round: the holder may still admit it,
+    and the issuer would then revoke with that salt. cleanup() prunes it if it closes unused.
+    """
+    for keys, record in issuee_rounds(vault, regk, issuer):
+        if record.grant == grant_said or vault.hby.db.erpy.get(keys=(record.grant,)) is not None:
+            vault.db.dhke.rem(keys=keys)
+
+
+def forget_issuer_rounds(vault, regk):
+    """Delete the closed issuer rounds of a deleted issued credential's registry.
+
+    An open round keeps its private key until cleanup() closes it.
+    """
+    for keys, record in rounds(vault, regk, ISSUER):
+        if not record.sk_cipher:
+            vault.db.dhke.rem(keys=keys)
 
 
 def issuer_applicable(vault, hab, grant):
