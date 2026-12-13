@@ -954,6 +954,13 @@ def deliver(doer, vault, hab, recipient, stream, *, reply=True, timeout=30.0):
 
     A generator for a running doer: yields the doer's tock while the transport works.
     Each message is wrapped in its own signed /fwd envelope on the mailbox route.
+
+    Raises:
+        MissingRouteError: no authorized route to the recipient.
+        kering.ConfigurationError: no transport could submit the message.
+        TimeoutError: the transport did not finish before the deadline.
+        OSError: the transport failed or returned a retryable status (no response, 408, 429, 5xx).
+        kering.ValidationError: the endpoint rejected the message with a non-retryable status.
     """
     role, endpoints = _require_route(vault, hab, recipient, reply=reply)
     poster = forwarding.StreamPoster(hby=vault.hby, hab=hab, recp=recipient, topic='credential')
@@ -982,8 +989,8 @@ def deliver(doer, vault, hab, recipient, stream, *, reply=True, timeout=30.0):
     # Own recurrence here so child transport failures reach the caller's retry boundary
     # rather than escaping through the vault scheduler.
     delivery = doing.DoDoer(doers=doers, tymth=doer.tymth)
-    delivery.enter()
     try:
+        delivery.enter()
         deadline = doer.tyme + timeout
         while not delivery.recur(tyme=doer.tyme):
             if doer.tyme >= deadline:
@@ -1246,6 +1253,7 @@ class SendIpexDoer(credentialing.CredentialUpdateDoer):
                 raise kering.ValidationError(error)
             # Receipts may take several scheduler turns. Endpoint authority can
             # change during that wait; StreamPoster must never fall back to witnesses.
+            # Result unused: fail before emitting 'sending'.
             _require_route(self.vault, self.hab, self.serder.sad['ri'],
                            reply=self.serder.route not in ('/ipex/admit', '/ipex/spurn'))
             self.vault.signals.emit_doer_event('Ipex', 'sending', {'said': self.said})

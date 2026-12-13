@@ -206,6 +206,54 @@ def test_deliver_sends_one_stream_through_the_route(ipex_vaults, monkeypatch):
             self.wind(tymth)
             yield self.tock
             yield from ipexing.deliver(self, pair.sender.vault, pair.issuer, pair.holder.pre, stream)
+            self.done = True
 
-    _doing.Doist(doers=[Sender()], tock=0.03125, limit=2.0).do()
+    sender = Sender()
+    sender.done = False
+    _doing.Doist(doers=[sender], tock=0.03125, limit=2.0).do()
+    assert sender.done
     assert network.sent == [(pair.holder.pre, stream)]
+
+
+def test_deliver_closes_entered_children_when_enter_fails(ipex_vaults, monkeypatch):
+    from hio.base import doing as _doing
+    from locksmith.core import ipexing
+    pair = issued_pair(ipex_vaults, Network(monkeypatch), 'deliver-enter')
+    stream = bytes(pair.issuer.replay(gvrsn=kering.Vrsn_2_0))
+    events = []
+
+    class Child(_doing.Doer):
+        def __init__(self, name, fail=False, **kwa):
+            super().__init__(**kwa)
+            self.name, self.fail = name, fail
+
+        def enter(self, **kwa):
+            if self.fail:
+                raise OSError('connection refused')
+            events.append(('enter', self.name))
+
+        def exit(self, **kwa):
+            events.append(('exit', self.name))
+
+    monkeypatch.setattr(ipexing.forwarding.StreamPoster, 'sendDirect',
+                        lambda self, hab, endpoints, msg: [Child('first'), Child('second', fail=True)])
+
+    class Sender(_doing.DoDoer):
+        error = None
+
+        def __init__(self):
+            super().__init__(doers=[_doing.doify(self.go)])
+
+        def go(self, tymth=None, tock=0.0, **kwa):
+            self.wind(tymth)
+            yield self.tock
+            try:
+                yield from ipexing.deliver(self, pair.sender.vault, pair.issuer, pair.holder.pre, stream)
+            except OSError as ex:
+                self.error = ex
+
+    sender = Sender()
+    _doing.Doist(doers=[sender], tock=0.03125, limit=1.0).do()
+    assert isinstance(sender.error, OSError)
+    assert events[0] == ('enter', 'first')
+    assert ('exit', 'first') in events
