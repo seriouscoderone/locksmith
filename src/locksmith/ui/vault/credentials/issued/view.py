@@ -135,7 +135,9 @@ class ViewIssuedCredentialDialog(LocksmithDialog):
             'signature': 'Issuer signature', 'registry': 'Registry'}.get(auth, 'Not currently verified')))
         if not self.received and not self.grant_said and self.credential['sad'].get('rd'):
             try:
-                state = auxiliary.issuer_dhke_state(self.app.vault, self.credential['sad']['rd'])
+                state = auxiliary.issuer_dhke_state(self.app.vault, self.credential['sad']['rd'],
+                                                    issuer=self.credential['sad']['i'],
+                                                    recipient=self.credential['recipient'])
             except Exception as ex:
                 # DHKE rounds hold secrets, so log the exception type only.
                 logger.warning('Key exchange state could not be read: %s', type(ex).__name__)

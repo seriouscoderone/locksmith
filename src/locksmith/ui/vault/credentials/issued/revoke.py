@@ -27,7 +27,7 @@ class RevokeCredentialDialog(LocksmithDialog):
         acdc = SerderACDC(raw=record.raw.encode()) if record else None
         if acdc is not None and acdc.regid and self._without_salt(acdc.regid):
             warning = QLabel('The holder has not completed key exchange, so they will not see this '
-                             'revocation. Verifiers will no longer see it as issued.')
+                             'revocation. Verifiers will no longer see it as active.')
             warning.setWordWrap(True)
             warning.setStyleSheet(f'color: {colors.WARNING_TEXT};')
             layout.addWidget(warning)

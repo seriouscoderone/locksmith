@@ -20,7 +20,7 @@ from test_dhke import _accept, _revoke_and_sync, _run, _send_grant, assert_no_se
 from test_keri_v2_compat import _deliver_ipex, ipex_vaults as ipex_vaults
 
 NOTE = "This issuer doesn't support revocation visibility"
-DETAIL = 'Revocation status unavailable: the issuer did not complete key exchange'
+DETAIL = 'Revocation status unavailable: key exchange with the issuer was not completed'
 
 
 def _labels(widget):
@@ -239,7 +239,7 @@ def test_issuer_state_and_revoke_warning(ipex_vaults, monkeypatch, qapp):
     dialog.show()
     # Verifiers have no shared salt either: after the revocation they see "Unknown state".
     assert ('The holder has not completed key exchange, so they will not see this revocation. '
-            'Verifiers will no longer see it as issued.') in _labels(dialog)
+            'Verifiers will no longer see it as active.') in _labels(dialog)
     assert dialog.revoke_button.isEnabled()
 
 
@@ -341,3 +341,23 @@ def test_accept_dialog_shows_no_unexpected_error_text(ipex_vaults, monkeypatch, 
     monkeypatch.setattr(dialog, 'show_error', shown.append)
     dialog._save_admit_sync()
     assert shown[-1] == 'Failed to accept credential: Grant is not addressed to the selected identifier'
+
+
+def test_key_exchange_not_applicable_without_dhke(ipex_vaults, monkeypatch, qapp):
+    pair = issued_pair(ipex_vaults, Network(monkeypatch), 'ui-notapplicable')
+    views = []  # kept referenced until teardown; see test_view_dialogs_show_status_detail_and_key_exchange
+
+    def key_exchange(said):
+        dialog = ViewIssuedCredentialDialog('', pair.sender, said)
+        views.append(dialog)
+        return [text for text in _all_labels(dialog) if text.startswith('Key exchange:')]
+    assert key_exchange(pair.said) == ['Key exchange: not started']           # positive control
+    local = pair.sender.hby.makeHab(name='local-holder')
+    local_said = _issue(pair.sender, pair.schema, local)
+    assert key_exchange(local_said) == ['Key exchange: not applicable']       # a local recipient
+    regk = credentialing.credential(pair.sender.vault, local_said)['sad']['rd']
+    assert auxiliary.issuer_dhke_state(pair.sender.vault, regk, issuer=pair.issuer.pre,
+                                       recipient=local.pre) == 'not applicable'
+    # A real group needs multisig inception; treat the issuer's own Hab class as the group class.
+    monkeypatch.setattr(auxiliary, 'GroupHab', type(pair.issuer))
+    assert key_exchange(pair.said) == ['Key exchange: not applicable']        # a group issuer

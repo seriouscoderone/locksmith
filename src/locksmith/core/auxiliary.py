@@ -326,14 +326,26 @@ def holder_dhke_state(vault, grant, *, nests=None):
     return 'established'
 
 
-def issuer_dhke_state(vault, regk):
+def issuer_dhke_applies(vault, issuer, recipient):
+    """False for an issued credential Locksmith never runs DHKE for, as ``issuer_applicable``
+    decides for its Grants: no recipient, a local recipient, or a group or non-local issuer."""
+    hab = vault.hby.habByPre(issuer)
+    return bool(recipient) and recipient not in vault.hby.prefixes and hab is not None \
+        and not isinstance(hab, GroupHab)
+
+
+def issuer_dhke_state(vault, regk, *, issuer=None, recipient=None):
     """The registry's key-exchange state, consistent with the salt ``issuer_salt`` uses.
 
     'pending' while a round newer than the chosen one is still open (or any round is open
     and none is chosen), 'complete' when a salt is chosen, 'not completed' when every round
-    closed without a usable salt, and 'not started' without rounds.
+    closed without a usable salt, and 'not started' without rounds. Given the credential's
+    issuer and recipient, a registry without rounds is 'not applicable' when
+    ``issuer_dhke_applies`` is False.
     """
     chosen, issued = issuer_choice(vault, regk)
+    if not issued and issuer is not None and not issuer_dhke_applies(vault, issuer, recipient):
+        return 'not applicable'
     if any(record.sk_cipher and (chosen is None or record.dt > chosen.dt) for record in issued):
         return 'pending'
     if chosen is not None:
