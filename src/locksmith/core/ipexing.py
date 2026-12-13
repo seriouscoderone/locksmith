@@ -1280,24 +1280,35 @@ class SendIpexDoer(credentialing.CredentialUpdateDoer):
                 if pre == self.hab.pre:
                     continue  # Its complete introduction was already sent above.
                 stream.extend(self.hab.replay(pre=pre, gvrsn=kering.Vrsn_2_0))
+            # DHKE never blocks or fails an IPEX delivery. Its helpers can touch secrets, so a
+            # failure is logged by exception type only and never stored in record.error.
             if self.serder.route == '/ipex/admit':
-                # The issuer must see the holder's DHKE reply before the Admit closes its Grant.
-                for reply in auxiliary.saved_replies(self.vault, self.serder.sad.get('p', '')):
+                try:
+                    # The issuer must see the holder's DHKE reply before the Admit closes its Grant.
+                    replies = auxiliary.saved_replies(self.vault, self.serder.sad.get('p', ''))
+                except Exception as ex:
+                    logger.warning('DHKE reply was not added to the Admit delivery: %s', type(ex).__name__)
+                    replies = []
+                for reply in replies:
                     stream.extend(reply)
             stream.extend(exchanging.serializeMessage(self.vault.hby, self.said))
-            if auxiliary.issuer_applicable(self.vault, self.hab, self.serder):
-                try:
+            try:
+                if auxiliary.issuer_applicable(self.vault, self.hab, self.serder):
                     # Same delivery as the Grant, after it, so the holder parses the Grant first.
                     stream.extend(auxiliary.issuer_query(self.vault, self.hab, self.serder))
-                except kering.ValidationError:
-                    logger.exception('DHKE query was not added to the Grant delivery')
+            except Exception as ex:
+                logger.warning('DHKE query was not added to the Grant delivery: %s', type(ex).__name__)
             yield from deliver(self, self.vault, self.hab, self.serder.sad['ri'], stream,
                                reply=self.serder.route not in ('/ipex/admit', '/ipex/spurn'),
                                timeout=self.Timeout)
             record.status = 'submitted'
             self.vault.db.outbox.pin((self.said,), record)
             if self.serder.route == '/ipex/admit':
-                auxiliary.mark_replies_sent(self.vault, self.serder.sad.get('p', ''))
+                try:
+                    auxiliary.mark_replies_sent(self.vault, self.serder.sad.get('p', ''))
+                except Exception as ex:
+                    # The Admit is already submitted; a failure here must not mark it failed and resend it.
+                    logger.warning('DHKE replies could not be marked sent: %s', type(ex).__name__)
             self.vault.signals.emit_doer_event('Ipex', 'transport_submitted', {'said': self.said})
         except (OSError, httping.HTTPException, kering.KeriError, ValueError) as ex:
             if record is not None and self.vault.db.opened:

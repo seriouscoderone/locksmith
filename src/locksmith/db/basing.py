@@ -6,7 +6,7 @@ locksmith.core.basing package
 
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 
 from keri.core import SerderACDC
 from keri.db import dbing, koming, subing
@@ -108,6 +108,18 @@ class DhkeRound:
     established_at: str = ''
     query_sent_at: float = 0.0    # last transmission, epoch seconds: issuer query or holder reply
     attempts: int = 0             # issuer: query resends; holder: reply transmissions
+
+    @classmethod
+    def _der(cls, d):
+        """Decode a stored row (keripy's helping.datify calls this).
+
+        A row written by an older or newer Locksmith still decodes: unknown keys are dropped,
+        and missing keys take their defaults ('' for the fields without one).
+        """
+        names = {item.name for item in fields(cls)}
+        values = dict(role='', grant='', peer='')
+        values.update((key, value) for key, value in d.items() if key in names)
+        return cls(**values)
 
 
 @dataclass

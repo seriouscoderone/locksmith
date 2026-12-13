@@ -1,4 +1,5 @@
 """Locksmith's /ipex/dhke support: shared-salt store, key agreement and handler hooks."""
+import json
 import logging
 from collections.abc import Mapping
 
@@ -74,10 +75,56 @@ def dhke_registries(grant, nests):
                    and nest.serder.iseaid == issuee})
 
 
+_unreadable = set()  # keys of undecodable rows already logged in this process
+
+
+def _decode_round(keys, raw):
+    """A stored row as a DhkeRound, or None (logged once, by key only) if it cannot be decoded.
+
+    keripy's Komer raises on such a row with the whole row in its message, and in a
+    passcode-less vault that row holds plaintext salts and keys. So rows are decoded here,
+    one at a time, with keripy's helping.datify (which calls DhkeRound._der), the same
+    way Komer decodes JSON.
+    """
+    try:
+        record = helping.datify(DhkeRound, json.loads(bytes(raw).decode('utf-8')))
+        if isinstance(record, DhkeRound):
+            return record
+        error = 'not a DHKE round'
+    except Exception as ex:
+        error = type(ex).__name__
+    if keys not in _unreadable:
+        _unreadable.add(keys)
+        logger.warning('Skipping unreadable DHKE round %s: %s', '.'.join(keys), error)
+    return None
+
+
+def round_items(vault, regk=None):
+    """Every readable stored round, or those of one registry, as ((regk, xid, role), DhkeRound) pairs.
+
+    An undecodable row is skipped, so it cannot hide the others or stop the caller. Every
+    read of the round store goes through this function or ``get_round``.
+    """
+    store = vault.db.dhke
+    top = f'{regk}{store.sep}'.encode() if regk else b''
+    items = []
+    for key, raw in vault.db.getTopItemIter(db=store.sdb, top=top):
+        keys = tuple(bytes(key).decode('utf-8').split(store.sep))
+        if (record := _decode_round(keys, raw)) is not None:
+            items.append((keys, record))
+    return items
+
+
+def get_round(vault, keys):
+    """The stored round at (regk, xid, role), or None if there is none or it cannot be decoded."""
+    store = vault.db.dhke
+    raw = vault.db.getVal(db=store.sdb, key=store.sep.join(keys).encode('utf-8'))
+    return _decode_round(tuple(keys), raw) if raw is not None else None
+
+
 def rounds(vault, regk, role):
     """Stored rounds for one registry and role, as ((regk, xid, role), DhkeRound) pairs."""
-    return [(keys, record) for keys, record in vault.db.dhke.getTopItemIter(keys=(regk,))
-            if keys[2] == role]
+    return [(keys, record) for keys, record in round_items(vault, regk) if keys[2] == role]
 
 
 def admitted(vault, grant_said):
@@ -127,7 +174,7 @@ def issuer_query(vault, hab, grant):
     regks = dhke_registries(grant, nests)
     if not regks:
         raise kering.ValidationError('Grant has no direct-issuance registry')
-    stored = {regk: vault.db.dhke.get((regk, xid, ISSUER)) for regk in regks}
+    stored = {regk: get_round(vault, (regk, xid, ISSUER)) for regk in regks}
     fresh = all(record is None for record in stored.values())
     if fresh:
         dt = helping.nowIso8601()
@@ -257,7 +304,7 @@ def holder_dhke_state(vault, grant, *, nests=None):
         return 'none'  # Group holders take the no-DHKE path.
     xid = exchange_id(grant)
     for regk in regks:
-        record = vault.db.dhke.get((regk, xid, ISSUEE))
+        record = get_round(vault, (regk, xid, ISSUEE))
         if record is None or record.peer != grant.pre:
             return 'none'
     return 'established'
@@ -298,7 +345,7 @@ def issuer_applicable(vault, hab, grant):
 
 
 def _holder_rounds_for_grant(vault, grant_said):
-    return [(keys, record) for keys, record in vault.db.dhke.getTopItemIter()
+    return [(keys, record) for keys, record in round_items(vault)
             if keys[2] == ISSUEE and record.grant == grant_said]
 
 
@@ -365,7 +412,7 @@ class LocksmithAuxiliaryHandler(auxing.AuxiliaryHandler):
             xid = payload.get('x') if isinstance(payload, Mapping) else None
             if not xid or (xid, auxing.DHKE_ROUTE) in self.requests:
                 return
-            waiting = [record for keys, record in self.vault.db.dhke.getTopItemIter()
+            waiting = [record for keys, record in round_items(self.vault)
                        if keys[1] == xid and keys[2] == ISSUER and record.sk_cipher]
             if not waiting:
                 return
@@ -391,7 +438,7 @@ class LocksmithAuxiliaryHandler(auxing.AuxiliaryHandler):
                 logger.warning('Unsupported DHKE key type %s from %s', code, grant.pre)
                 return
         db = self.vault.db
-        existing = {regk: db.dhke.get((regk, xid, ISSUEE)) for regk in issuer_keys}
+        existing = {regk: get_round(self.vault, (regk, xid, ISSUEE)) for regk in issuer_keys}
         if any(existing.values()):
             # A resend: the issuer has not seen our reply. Send the same one again, without backoff.
             for regk, record in existing.items():
@@ -417,7 +464,7 @@ class LocksmithAuxiliaryHandler(auxing.AuxiliaryHandler):
     def _establish(self, xid, holder_keys):
         db, now, changed = self.vault.db, helping.nowIso8601(), False
         for regk, holder_pk in holder_keys.items():
-            record = db.dhke.get((regk, xid, ISSUER))
+            record = get_round(self.vault, (regk, xid, ISSUER))
             if record is None or not record.sk_cipher:
                 continue  # Not a round this wallet opened, or already closed.
             salt = derive_salt(holder_pk, open_key(self.vault, record.sk_cipher))

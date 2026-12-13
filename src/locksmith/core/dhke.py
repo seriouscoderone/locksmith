@@ -97,7 +97,7 @@ class DhkeDoer(doing.DoDoer):
         """
         db, hby = self.vault.db, self.vault.hby
         issuer, holder = {}, {}
-        for keys, record in list(db.dhke.getTopItemIter()):
+        for keys, record in auxiliary.round_items(self.vault):
             if keys[2] == auxiliary.ISSUER and record.sk_cipher:
                 issuer.setdefault(record.grant, []).append((keys, record))
             elif keys[2] == auxiliary.ISSUEE:
@@ -181,7 +181,7 @@ class DhkeDoer(doing.DoDoer):
         Admit can carry a reply, so ``_issuer`` and ``_holder`` re-read each round first.
         """
         issuer, holder = {}, {}
-        for keys, record in list(self.vault.db.dhke.getTopItemIter()):
+        for keys, record in auxiliary.round_items(self.vault):
             _, xid, role = keys
             if role == auxiliary.ISSUER and record.sk_cipher:
                 issuer.setdefault(xid, []).append((keys, record))
@@ -218,7 +218,7 @@ class DhkeDoer(doing.DoDoer):
         """
         fresh = []
         for keys, _ in entries:
-            record = self.vault.db.dhke.get(keys)
+            record = auxiliary.get_round(self.vault, keys)
             if record is not None and usable(record):
                 fresh.append((keys, record))
         return fresh
