@@ -80,12 +80,24 @@ def rounds(vault, regk, role):
             if keys[2] == role]
 
 
+def admitted(vault, grant_said):
+    """True when this wallet holds an /ipex/admit reply to the Grant (keripy's erpy index)."""
+    response = vault.hby.db.erpy.get(keys=(grant_said,))
+    answer = vault.hby.db.exns.get(keys=(response.qb64,)) if response is not None else None
+    return answer is not None and answer.route == '/ipex/admit'
+
+
 def issuer_salt(vault, regk):
-    """The shared salt from this wallet's newest established issuer round, or None."""
+    """The shared salt from this wallet's newest established issuer round, or None.
+
+    Rounds whose Grant was admitted come first: the holder may have pruned the round of
+    a newer Grant it spurned, so only an admitted Grant's salt is sure to be kept.
+    """
     established = [record for _, record in rounds(vault, regk, ISSUER) if record.salt]
     if not established:
         return None
-    return open_salt(vault, max(established, key=lambda record: record.established_at).salt)
+    preferred = [record for record in established if admitted(vault, record.grant)] or established
+    return open_salt(vault, max(preferred, key=lambda record: record.established_at).salt)
 
 
 def nest_proofs(nest):

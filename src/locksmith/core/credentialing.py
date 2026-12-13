@@ -170,7 +170,11 @@ def credential_state(vault, acdc, blinder=None, *, blinders=None):
     given = blinders if blinders is not None else [blinder]
     attached = {proof.said for proof in given if proof is not None}
     given = [proof for proof in given if proof is not None]
-    given.extend(auxiliary.derived_blinders(vault, acdc, updates, attached))
+    try:
+        given.extend(auxiliary.derived_blinders(vault, acdc, updates, attached))
+    except Exception:
+        # Best effort: without derived proofs the state degrades to unknown, never to a false value.
+        logger.exception('Derived registry proofs for %s could not be read', acdc.said)
     try:
         return regeventing.vetBinds(rip=rip, updates=updates, db=vault.hby.db,
                                    acdc=acdc, target=acdc.said, blinders=given)
@@ -301,18 +305,34 @@ def credentials(vault, received=None):
     return [credential(vault, said, received=received is True) for said in credential_saids(vault, received)]
 
 
+def _accepted_registry(vault, said):
+    """The (registry, issuer) of an accepted credential, read from its retained Grant."""
+    record = vault.db.accepted.get(keys=(said,))
+    if record is None:
+        return None, None
+    for nest in exchanging.loadParsedNestedSubstreams(vault.hby, record.grant):
+        if nest.serder.said == said:
+            return nest.serder.sad.get('rd'), nest.serder.sad.get('i')
+    return None, None
+
+
 def delete_credential(vault, said, received=False):
-    """Remove one wallet entry while retaining signed protocol history."""
-    sad = None
+    """Remove one wallet entry while retaining signed protocol history.
+
+    Deleting a received credential also forgets its DHKE salts, unless another accepted
+    credential still uses the same registry. The deletion never depends on reading the
+    credential: if its Grant cannot be read, the salts are kept.
+    """
+    regk = issuer = None
     if received:
         try:
-            sad = credential(vault, said, received=True)['sad']
-        except kering.ValidationError:
-            sad = None
+            regk, issuer = _accepted_registry(vault, said)
+        except Exception:
+            logger.exception('Accepted credential %s could not be read; keeping its DHKE salts', said)
     store = vault.db.accepted if received else vault.db.issued
     removed = store.rem(keys=(said,))
-    if removed and sad is not None and sad.get('rd'):
-        auxiliary.forget_issuee_rounds(vault, sad['rd'], sad['i'])
+    if removed and regk and issuer and regk not in auxiliary.accepted_registries(vault):
+        auxiliary.forget_issuee_rounds(vault, regk, issuer)
     return removed
 
 
@@ -793,7 +813,12 @@ class RevokeCredentialDoer(CredentialUpdateDoer):
             else:
                 if credential(self.vault, acdc.said)['status']['et'] != 'issued':
                     raise kering.ValidationError('Wait for verified issuance before revoking')
-                salt = auxiliary.issuer_salt(self.vault, acdc.regid)
+                try:
+                    salt = auxiliary.issuer_salt(self.vault, acdc.regid)
+                except Exception:
+                    # Revocation must never depend on DHKE; log the SAID only, never the salt.
+                    logger.exception('The shared salt for %s could not be read', acdc.said)
+                    salt = None
                 if salt is None:
                     logger.warning('Revoking %s without a shared salt; the holder will not see this revocation',
                                    acdc.said)

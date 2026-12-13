@@ -3,11 +3,13 @@ import logging
 
 import pysodium
 import pytest
+from hio.base import doing as _d
 from keri import kering
 from keri.app import habbing
-from keri.core import Blinder, Diger, Salter
+from keri.core import Blinder, Diger, Number, Salter
 
 from locksmith.core import auxiliary
+from locksmith.core import credentialing as _cred
 from locksmith.db.basing import DhkeRound, LocksmithBaser
 from dhke_harness import Network, issued_pair, prepared_grant
 from test_keri_v2_compat import _deliver_ipex, ipex_vaults as ipex_vaults
@@ -795,10 +797,6 @@ def test_failing_rearm_after_restart_backs_off(ipex_vaults, monkeypatch, fast_dh
     assert len(builds) == 2
 
 
-from hio.base import doing as _d
-from locksmith.core import credentialing as _cred
-
-
 def _revoke_and_sync(pair):
     doer = _cred.RevokeCredentialDoer(pair.sender, pair.said)
     _d.Doist(doers=[doer], tock=0.03125, limit=31).do()
@@ -864,6 +862,13 @@ def test_foreign_issuer_round_is_ignored(ipex_vaults, monkeypatch):
     assert pair.receiver.vault.db.dhke.get(planted).derived == {}
 
 
+def _blinded_with(pair, update, issuer_round):
+    """True when the issuer blinded this revocation update with the salt of ``issuer_round``."""
+    salt = auxiliary.open_salt(pair.sender.vault, issuer_round.salt).qb64
+    return Blinder.unblind(said=update.sad['b'], acdc=pair.said, states=['revoked'],
+                           salt=salt, sn=Number(numh=update.sad['n']).num) is not None
+
+
 def test_regrant_after_spurn_uses_newest_salt(ipex_vaults, monkeypatch, fast_dhke):
     network = Network(monkeypatch)
     pair = issued_pair(ipex_vaults, network, 'regrant')
@@ -876,7 +881,9 @@ def test_regrant_after_spurn_uses_newest_salt(ipex_vaults, monkeypatch, fast_dhk
     assert _issuer_round(pair, first).salt and _issuer_round(pair, second).salt
     newest = auxiliary.issuer_salt(pair.sender.vault, pair.regk).qb64
     assert newest == auxiliary.open_salt(pair.sender.vault, _issuer_round(pair, second).salt).qb64
-    _revoke_and_sync(pair)
+    update = _revoke_and_sync(pair)
+    assert _blinded_with(pair, update, _issuer_round(pair, second))
+    assert not _blinded_with(pair, update, _issuer_round(pair, first))
     assert _cred.credential(pair.receiver.vault, pair.said)['status']['et'] == 'revoked'
 
 
@@ -904,3 +911,101 @@ def test_deleting_received_credential_forgets_its_salts(ipex_vaults, monkeypatch
     assert auxiliary.issuee_rounds(pair.receiver.vault, pair.regk, pair.issuer.pre)
     assert _cred.delete_credential(pair.receiver.vault, pair.said, received=True)
     assert auxiliary.issuee_rounds(pair.receiver.vault, pair.regk, pair.issuer.pre) == []
+
+
+def test_spurned_newer_grant_does_not_take_the_admitted_grants_salt(ipex_vaults, monkeypatch, fast_dhke):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'readmit')
+    older = _send_grant(pair, network)
+    _run(network, pair.receiver, pair.sender)           # reply delivered by DhkeDoer
+    newer = _send_grant(pair, network)
+    _run(network, pair.receiver, pair.sender)
+    assert _issuer_round(pair, older).salt and _issuer_round(pair, newer).salt
+    _ipexing.respond(pair.receiver.vault, newer.said, 'Spurn')
+    _run(network, pair.receiver, pair.sender)
+    assert _holder_round(pair, newer) is None            # pruned: no accepted credential used it yet
+    _accept(pair, older, network)
+    update = _revoke_and_sync(pair)
+    assert _blinded_with(pair, update, _issuer_round(pair, older))
+    assert _cred.credential(pair.receiver.vault, pair.said)['status']['et'] == 'revoked'
+
+
+def test_unreadable_salt_does_not_block_revocation(ipex_vaults, monkeypatch, caplog):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'badsalt')
+    grant = _send_grant(pair, network)
+    _accept(pair, grant, network)
+    assert _issuer_round(pair, grant).salt
+
+    def unreadable(vault, regk):
+        raise ValueError('decryption failed')
+
+    monkeypatch.setattr(auxiliary, 'issuer_salt', unreadable)
+    level = _cred.logger.level
+    _cred.logger.addHandler(caplog.handler)
+    _cred.logger.setLevel(logging.WARNING)
+    try:
+        doer = _cred.RevokeCredentialDoer(pair.sender, pair.said)
+        _d.Doist(doers=[doer], tock=0.03125, limit=31).do()
+    finally:
+        _cred.logger.removeHandler(caplog.handler)
+        _cred.logger.setLevel(level)
+    assert _cred.credential(pair.sender.vault, pair.said)['status']['et'] == 'revoked'
+    assert 'without a shared salt' in caplog.text
+    assert 'Credential revocation failed' not in caplog.text
+
+
+def test_unreadable_holder_round_degrades_to_unknown(ipex_vaults, monkeypatch):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'badround')
+    grant = _send_grant(pair, network)
+    _accept(pair, grant, network)
+    _revoke_and_sync(pair)
+
+    def undecryptable(vault, stored):
+        raise ValueError('decryption failed')
+
+    monkeypatch.setattr(auxiliary, 'open_salt', undecryptable)
+    listed = _cred.credentials(pair.receiver.vault, received=True)
+    assert [entry['status']['et'] for entry in listed] == ['unknown']
+
+
+def test_received_credential_whose_view_crashes_can_be_deleted(ipex_vaults, monkeypatch):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'crashdel')
+    grant = _send_grant(pair, network)
+    _accept(pair, grant, network)
+
+    def crash(vault, nest):
+        raise RuntimeError('unreadable evidence')
+
+    monkeypatch.setattr(_cred, 'authentication', crash)
+    assert _cred.delete_credential(pair.receiver.vault, pair.said, received=True)
+    assert pair.receiver.vault.db.accepted.get((pair.said,)) is None
+    assert auxiliary.issuee_rounds(pair.receiver.vault, pair.regk, pair.issuer.pre) == []
+
+
+def test_unreadable_grant_still_deletes_and_keeps_salts(ipex_vaults, monkeypatch):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'nogrant')
+    grant = _send_grant(pair, network)
+    _accept(pair, grant, network)
+
+    def unreadable(hby, said):
+        raise RuntimeError('corrupt Grant')
+
+    monkeypatch.setattr(_cred.exchanging, 'loadParsedNestedSubstreams', unreadable)
+    assert _cred.delete_credential(pair.receiver.vault, pair.said, received=True)
+    assert pair.receiver.vault.db.accepted.get((pair.said,)) is None
+    assert auxiliary.issuee_rounds(pair.receiver.vault, pair.regk, pair.issuer.pre)
+
+
+def test_deleting_keeps_salts_another_accepted_credential_uses(ipex_vaults, monkeypatch):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'sibling')
+    grant = _send_grant(pair, network)
+    _accept(pair, grant, network)
+    # A non-Locksmith issuer can put several credentials in one registry.
+    monkeypatch.setattr(auxiliary, 'accepted_registries', lambda vault: {pair.regk})
+    assert _cred.delete_credential(pair.receiver.vault, pair.said, received=True)
+    assert auxiliary.issuee_rounds(pair.receiver.vault, pair.regk, pair.issuer.pre)
