@@ -5,7 +5,7 @@ import pysodium
 import pytest
 from keri import kering
 from keri.app import habbing
-from keri.core import Blinder, Salter
+from keri.core import Blinder, Diger, Salter
 
 from locksmith.core import auxiliary
 from locksmith.db.basing import DhkeRound, LocksmithBaser
@@ -331,3 +331,257 @@ def test_ipex_fixture_grants_are_not_bundled(ipex_vaults):
     grant, atc = native.grant(issuer, holder.pre, 'Grant', proof)
     _ipexing.prepare(sender.vault, issuer, grant, atc)
     assert not auxiliary.issuer_applicable(sender.vault, issuer, grant)
+
+
+from types import SimpleNamespace
+
+
+@pytest.fixture
+def fast_dhke(monkeypatch):
+    """Run DhkeDoer on every scheduler turn instead of once per second of doer time."""
+    from locksmith.core import dhke
+    monkeypatch.setattr(dhke.DhkeDoer, 'Tock', 0.0)
+    return dhke
+
+
+def _run(network, *apps, turns=64):
+    network.run(*apps, turns=turns)
+
+
+def test_holder_offline_gets_query_and_reply_flows_later(ipex_vaults, monkeypatch, fast_dhke):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'offline')
+    pair.receiver.close_vault()
+    grant, atc = _ipexing.grant(pair.sender.vault, pair.issuer, pair.said, pair.holder.pre)
+    _ipexing.submit(pair.sender.vault, pair.issuer, grant, atc)
+    _run(network, pair.sender)
+    assert network.held[pair.holder.pre]          # Grant + query waiting like a mailbox
+    pair.receiver = network.add(ipex_vaults('offline-holder'))
+    network.flush(pair.holder.pre)
+    assert _holder_round(pair, grant).salt
+    _run(network, pair.receiver, pair.sender)     # DhkeDoer sends the reply
+    assert _issuer_round(pair, grant).salt
+    assert _holder_round(pair, grant).reply_sent
+
+
+def test_issuer_restart_rearms_identical_query(ipex_vaults, monkeypatch, fast_dhke):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'rearm')
+    pair.receiver.close_vault()                    # hold the reply path back
+    grant, atc = _ipexing.grant(pair.sender.vault, pair.issuer, pair.said, pair.holder.pre)
+    _ipexing.submit(pair.sender.vault, pair.issuer, grant, atc)
+    _run(network, pair.sender)
+    pair.sender.close_vault()
+    pair.sender = network.add(ipex_vaults('rearm-issuer'))
+    _run(network, pair.sender, turns=8)            # re-arm happens on the first pass
+    assert (auxiliary.exchange_id(grant), '/ipex/dhke') in pair.sender.vault.auxiliary.requests
+    pair.receiver = network.add(ipex_vaults('rearm-holder'))
+    network.flush(pair.holder.pre)
+    _run(network, pair.receiver, pair.sender)
+    assert _issuer_round(pair, grant).salt
+
+
+def test_reply_before_first_doer_pass_after_issuer_restart(ipex_vaults, monkeypatch):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'mailboxfirst')
+    pair.receiver.close_vault()
+    grant, atc = _ipexing.grant(pair.sender.vault, pair.issuer, pair.said, pair.holder.pre)
+    _ipexing.submit(pair.sender.vault, pair.issuer, grant, atc)
+    _run(network, pair.sender)
+    pair.sender.close_vault()
+    pair.receiver = network.add(ipex_vaults('mailboxfirst-holder'))
+    network.flush(pair.holder.pre)                 # the holder answers inside its hook
+    holder = pair.receiver.hby.habByPre(pair.holder.pre)   # the reopened vault's own Hab
+    admit, admit_atc = _ipexing.admit(pair.receiver.vault, holder, grant.said)
+    frame = _holder_round(pair, grant).reply.encode() + bytes(admit.raw) + bytes(admit_atc)
+    pair.sender = network.add(ipex_vaults('mailboxfirst-issuer'))
+    assert (auxiliary.exchange_id(grant), '/ipex/dhke') not in pair.sender.vault.auxiliary.requests
+    # A retained mailbox frame parsed before DhkeDoer's first pass: no scheduler turn has run.
+    _deliver_ipex(pair.sender.vault, frame)
+    record = _issuer_round(pair, grant)
+    assert record.salt and not record.sk_cipher
+
+
+def test_closed_grant_deletes_issuer_private_key(ipex_vaults, monkeypatch, fast_dhke):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'spurned')
+    monkeypatch.setattr(auxiliary, 'saved_replies', lambda vault, said: [])   # keep the issuer unestablished
+    monkeypatch.setattr(auxiliary.LocksmithAuxiliaryHandler, '_answer', lambda self, q, k: None)
+    grant = _send_grant(pair, network)
+    assert _issuer_round(pair, grant).sk_cipher
+    _ipexing.respond(pair.receiver.vault, grant.said, 'Spurn')
+    _run(network, pair.receiver, pair.sender)
+    record = _issuer_round(pair, grant)
+    assert record.sk_cipher == '' and record.salt == ''
+
+
+def test_expired_grant_deletes_issuer_private_key(ipex_vaults, monkeypatch, fast_dhke):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'expired')
+    monkeypatch.setattr(auxiliary.LocksmithAuxiliaryHandler, '_answer', lambda self, q, k: None)
+    grant = _send_grant(pair, network)
+    assert _issuer_round(pair, grant).sk_cipher
+    # Patched only now: submit() and SendIpexDoer also consult expiry_error.
+    monkeypatch.setattr(_ipexing, 'expiry_error', lambda vault, exn: 'This exchange has expired.')
+    _run(network, pair.sender)
+    record = _issuer_round(pair, grant)
+    assert record.sk_cipher == '' and record.salt == ''
+
+
+def test_admit_without_reply_deletes_issuer_private_key(ipex_vaults, monkeypatch, fast_dhke):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'noreply')
+    monkeypatch.setattr(auxiliary.LocksmithAuxiliaryHandler, '_answer', lambda self, q, k: None)
+    monkeypatch.setattr(auxiliary, 'saved_replies', lambda vault, said: [])   # an older holder
+    grant = _send_grant(pair, network)
+    _accept(pair, grant, network)
+    record = _issuer_round(pair, grant)
+    assert record.sk_cipher == '' and record.salt == ''
+
+
+def test_saved_to_file_admit_still_delivers_reply(ipex_vaults, monkeypatch, fast_dhke):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'fileadmit')
+    grant = _send_grant(pair, network)
+    _ipexing.admit(pair.receiver.vault, pair.holder, grant.said, send=False)
+    assert pair.receiver.hby.db.erpy.get(keys=(grant.said,)) is not None
+    assert not _holder_round(pair, grant).reply_sent
+    _run(network, pair.receiver, pair.sender)
+    assert _issuer_round(pair, grant).salt
+    assert _holder_round(pair, grant).reply_sent
+
+
+def test_bad_round_does_not_block_other_rounds(ipex_vaults, monkeypatch, fast_dhke):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'badround')
+    real_issuer = fast_dhke.DhkeDoer._issuer
+
+    def flaky(self, xid, entries):
+        if xid == 'Ebad':
+            raise kering.ValidationError('DHKE query build failed')
+        return real_issuer(self, xid, entries)
+    monkeypatch.setattr(fast_dhke.DhkeDoer, '_issuer', flaky)
+    for app in (pair.sender, pair.receiver):
+        app.vault.db.dhke.put(('Ebadreg', 'Ebad', auxiliary.ISSUER),
+                              DhkeRound(role='issuer', grant='Ebadgrant', peer=pair.holder.pre, sk_cipher='Obad'))
+    grant = _send_grant(pair, network)
+    assert not _holder_round(pair, grant).reply_sent
+    _run(network, pair.receiver, pair.sender)      # the holder's reply job still runs
+    assert _holder_round(pair, grant).reply_sent and _issuer_round(pair, grant).salt
+    extra = ('Eextrareg', auxiliary.exchange_id(grant), auxiliary.ISSUER)
+    pair.sender.vault.db.dhke.put(extra, DhkeRound(role='issuer', grant=grant.said, peer=pair.holder.pre,
+                                                   sk_cipher='Oextra'))
+    _ipexing.respond(pair.receiver.vault, grant.said, 'Spurn')
+    _run(network, pair.receiver, pair.sender)
+    assert pair.sender.vault.db.dhke.get(extra).sk_cipher == ''
+
+
+def test_resend_uses_backoff(ipex_vaults, monkeypatch, fast_dhke):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'backoff')
+    monkeypatch.setattr(auxiliary.LocksmithAuxiliaryHandler, '_answer', lambda self, q, k: None)
+    clock = [1_000_000.0]
+    monkeypatch.setattr(fast_dhke, 'now', lambda: clock[0])
+    grant = _send_grant(pair, network)
+    _run(network, pair.sender, turns=8)
+    first = _issuer_round(pair, grant)
+    assert first.query_sent_at == clock[0] and first.attempts == 0
+    sends = len(network.sent)
+    clock[0] += fast_dhke.DhkeDoer.ResendDelays[0] - 1
+    _run(network, pair.sender, turns=8)
+    assert len(network.sent) == sends
+    clock[0] += 2
+    _run(network, pair.sender, turns=8)
+    assert len(network.sent) == sends + 1 and _issuer_round(pair, grant).attempts == 1
+
+
+def test_holder_reply_uses_backoff(ipex_vaults, monkeypatch, fast_dhke):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'replybackoff')
+    clock = [1_000_000.0]
+    monkeypatch.setattr(fast_dhke, 'now', lambda: clock[0])
+    grant = _send_grant(pair, network)
+    calls = []
+
+    def unreachable(doer, vault, hab, recipient, stream, *, reply=True, timeout=30.0):
+        calls.append(recipient)
+        raise OSError('issuer unreachable')
+        yield  # a generator, like deliver()
+    monkeypatch.setattr(_ipexing, 'deliver', unreachable)
+    _run(network, pair.receiver, turns=8)
+    held = _holder_round(pair, grant)
+    assert calls == [pair.issuer.pre]
+    assert held.attempts == 1 and held.query_sent_at == clock[0] and not held.reply_sent
+    clock[0] += fast_dhke.DhkeDoer.ResendDelays[0] + 1
+    _run(network, pair.receiver, turns=8)
+    assert len(calls) == 2
+
+
+def test_cleanup_prunes_unusable_holder_rounds(ipex_vaults, monkeypatch):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'prune')
+    grant = _send_grant(pair, network)
+    db = pair.receiver.vault.db
+    gone = ('Egonereg', 'Egonexid', auxiliary.ISSUEE)    # its Grant left escrow unverified
+    db.dhke.put(gone, DhkeRound(role='issuee', grant='Egonegrant', peer=pair.issuer.pre, reply='reply'))
+    pair.receiver.vault.dhke.cleanup()
+    assert db.dhke.get(gone) is None
+    assert _holder_round(pair, grant) is not None        # a live Grant keeps its round
+    _ipexing.respond(pair.receiver.vault, grant.said, 'Spurn')
+    pair.receiver.vault.dhke.cleanup()
+    assert _holder_round(pair, grant) is None             # spurned, and no accepted credential uses it
+
+
+def test_cleanup_keeps_rounds_for_accepted_credentials(ipex_vaults, monkeypatch):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'keep')
+    grant = _send_grant(pair, network)
+    _accept(pair, grant, network)
+    kept = (pair.regk, 'Ekeptxid', auxiliary.ISSUEE)
+    pair.receiver.vault.db.dhke.put(kept, DhkeRound(role='issuee', grant='Egonegrant',
+                                                    peer=pair.issuer.pre, reply='reply'))
+    pair.receiver.vault.dhke.cleanup()
+    assert pair.receiver.vault.db.dhke.get(kept).reply_sent
+    assert _holder_round(pair, grant) is not None
+
+
+def test_derived_blinders_are_sealed_and_misses_cached(monkeypatch):
+    with habbing.openHby(name='dhke-derived', temp=True, bran='MyPasscodeARealSecret',
+                         version=kering.Vrsn_2_0) as hby:
+        db = LocksmithBaser(name='dhke-derived', temp=True)
+        try:
+            vault = SimpleNamespace(db=db, hby=hby)
+            hit, miss = Salter(), Salter()
+            # Blinder needs a full-length SAID for the ACDC (a short placeholder raises ShortageError).
+            acdc = SimpleNamespace(regid='Ereg', israid='Eissuer', said=Diger(ser=b'acdc').qb64)
+            blinder = Blinder.blind(salt=hit.qb64, sn=2, acdc=acdc.said, state='revoked')
+            update = SimpleNamespace(sad={'b': blinder.said, 'n': '2'})
+            for xid, peer, salt in (('Exid0', 'Eother', hit), ('Exid1', 'Eissuer', miss), ('Exid2', 'Eissuer', hit)):
+                db.dhke.put(('Ereg', xid, 'issuee'), DhkeRound(role='issuee', grant=xid, peer=peer,
+                                                               salt=auxiliary.seal_salt(vault, salt)))
+            unblinds = []
+            real_unblind = Blinder.unblind
+
+            def counting(*args, **kwa):
+                unblinds.append(kwa['salt'])
+                return real_unblind(*args, **kwa)
+            monkeypatch.setattr(Blinder, 'unblind', staticmethod(counting))
+            assert [proof.said for proof in auxiliary.derived_blinders(vault, acdc, [update], set())] == [blinder.said]
+            assert len(unblinds) == 2                       # one miss (Exid1), one hit (Exid2)
+            assert [proof.said for proof in auxiliary.derived_blinders(vault, acdc, [update], set())] == [blinder.said]
+            assert len(unblinds) == 2                       # both outcomes were cached
+            other, missed, found = (db.dhke.get(('Ereg', xid, 'issuee')) for xid in ('Exid0', 'Exid1', 'Exid2'))
+            assert other.derived == {}                      # another issuer's round is never tried
+            assert missed.derived == {blinder.said: ''}
+            assert found.derived[blinder.said] and found.derived[blinder.said] != blinder.qb64
+            assert auxiliary.open_blinder(vault, found.derived[blinder.said]).qb64 == blinder.qb64
+        finally:
+            db.close()
+
+
+def test_doer_drains_dhke_cues(ipex_vaults):
+    app = ipex_vaults('cues')
+    app.vault.cues.extend([dict(kin='auxiliary', r='/qry/ipex/dhke', d='E1', x='E2'),
+                           dict(kin='keystate', aid='Eaid', sn=0), dict(kin='other')])
+    app.vault.dhke.drain_cues()
+    assert list(app.vault.cues) == [dict(kin='other')]

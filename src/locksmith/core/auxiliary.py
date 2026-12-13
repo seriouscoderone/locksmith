@@ -1,5 +1,6 @@
 """Locksmith's /ipex/dhke support: shared-salt store, key agreement and handler hooks."""
 import logging
+from collections.abc import Mapping
 
 import pysodium
 from keri import kering
@@ -127,6 +128,73 @@ def issuer_query(vault, hab, grant):
     return bytes(serder.raw) + bytes(atc)
 
 
+
+def issuee_rounds(vault, regk, issuer):
+    """This holder's rounds for a registry, answered for queries from that registry's issuer.
+
+    Any Grant sender can make the holder answer a query that names a registry, so rounds
+    answered for anyone else must never count for that registry.
+    """
+    return [(keys, record) for keys, record in rounds(vault, regk, ISSUEE) if record.peer == issuer]
+
+
+def accepted_registries(vault):
+    """Registries of the credentials this wallet has accepted."""
+    regks = set()
+    for keys, accepted in vault.db.accepted.getTopItemIter():
+        for nest in exchanging.loadParsedNestedSubstreams(vault.hby, accepted.grant):
+            if nest.serder.said == keys[0] and nest.serder.regid:
+                regks.add(nest.serder.regid)
+    return regks
+
+
+def registry_updates(vault, regk):
+    """Local TEL updates sn >= 1 for a registry, oldest first; empty without a head."""
+    store = vault.rgy.store
+    head = store.headEvent(regk)
+    if head is None:
+        return []
+    updates = []
+    for sn in range(1, Number(numh=head.sad['n']).num + 1):
+        update = store.seqEvent(regk, sn)
+        if update is None:
+            break
+        updates.append(update)
+    return updates
+
+
+def derived_blinders(vault, acdc, updates, attached):
+    """Unblind registry updates that have no disclosure, using this wallet's issuee salts.
+
+    Only rounds answered for the credential's own issuer count. ``attached`` holds BLIDs
+    already disclosed. vetBinds rejects duplicate disclosures, so the result has at most
+    one Blinder per BLID and none for an attached BLID. Each round caches a hit as a sealed
+    blinder and a miss as '', so a (round, BLID) pair costs at most one Argon2 run.
+    """
+    entries = [(keys, record) for keys, record in issuee_rounds(vault, acdc.regid, acdc.israid)
+               if record.salt]
+    found = {}
+    for update in updates if entries else ():
+        blid = update.sad['b']
+        if blid in attached or blid in found:
+            continue
+        cached = next((record.derived[blid] for _, record in entries if record.derived.get(blid)), None)
+        if cached is not None:
+            found[blid] = open_blinder(vault, cached)
+            continue
+        sn = Number(numh=update.sad['n']).num
+        for keys, record in entries:
+            if blid in record.derived:
+                continue  # A known miss for this round's salt.
+            proof = Blinder.unblind(said=blid, acdc=acdc.said, states=['issued', 'revoked'],
+                                    salt=open_salt(vault, record.salt).qb64, sn=sn)
+            record.derived[blid] = seal_blinder(vault, proof) if proof is not None else ''
+            vault.db.dhke.pin(keys, record)
+            if proof is not None:
+                found[blid] = proof
+                break
+    return list(found.values())
+
 def issuer_applicable(vault, hab, grant):
     """True when this wallet should run DHKE for an outgoing Grant it delivers over the network."""
     origins = grant.sad.get('a', {}).get('o') if grant.route == '/ipex/grant' else None
@@ -180,6 +248,8 @@ class LocksmithAuxiliaryHandler(auxing.AuxiliaryHandler):
         return registries
 
     def processReply(self, *, serder, route, **kwa):
+        if route == auxing.DHKE_ROUTE and self.vault is not None:
+            self._rearm(serder)
         registries = super().processReply(serder=serder, route=route, **kwa)
         if route == auxing.DHKE_ROUTE and self.vault is not None:
             try:
@@ -187,6 +257,31 @@ class LocksmithAuxiliaryHandler(auxing.AuxiliaryHandler):
             except Exception:
                 logger.exception('DHKE reply could not be stored')
         return registries
+
+    def _rearm(self, reply):
+        """Rebuild this issuer's query after a restart, before keripy matches the reply to it.
+
+        Mailbox frames retained across a restart can be parsed before DhkeDoer's first pass.
+        Without this, keripy rejects the reply as having no pending query, and the Admit that
+        follows it closes the round without a salt.
+        """
+        try:
+            payload = reply.ked.get('a')
+            xid = payload.get('x') if isinstance(payload, Mapping) else None
+            if not xid or (xid, auxing.DHKE_ROUTE) in self.requests:
+                return
+            waiting = [record for keys, record in self.vault.db.dhke.getTopItemIter()
+                       if keys[1] == xid and keys[2] == ISSUER and record.sk_cipher]
+            if not waiting:
+                return
+            grant = self.hby.db.exns.get(keys=(waiting[0].grant,))
+            if grant is None or self.hby.db.erpy.get(keys=(grant.said,)) is not None:
+                return  # The Grant is closed; keripy rejects the reply anyway.
+            hab = self.hby.habByPre(grant.pre)
+            if hab is not None:
+                issuer_query(self.vault, hab, grant)
+        except Exception:
+            logger.exception('DHKE query could not be re-armed')
 
     def _answer(self, query, issuer_keys):
         xid = query.ked['q']['x']

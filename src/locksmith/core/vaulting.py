@@ -24,6 +24,7 @@ from keri.peer import exchanging
 from locksmith.core import indirecting, challenging, ipexing, registries, remoting
 from locksmith.core.adjudication import Watchmen, KeyStateVarianceAuthority
 from locksmith.core.configing import ENABLE_TURRET_BROWSER_PLUGIN
+from locksmith.core.dhke import DhkeDoer
 from locksmith.core.grouping import CounselingCompletionDoer
 from locksmith.core.receipting import LocksmithReceiptor
 from locksmith.core.signals import DoerSignalBridge
@@ -182,6 +183,7 @@ class Vault(doing.DoDoer):
         self.toast_doer = NotificationToastDoer(vault=self)
         self.registry_evidence = registries.RegistryEvidenceDoer(self)
         self.ipex_outbox = ipexing.IpexOutboxDoer(self)
+        self.dhke = DhkeDoer(self)
         self.turrent_doer: TurretDoer | None = None
         if ENABLE_TURRET_BROWSER_PLUGIN and self.pluginSettings is not None:
             self.turrent_doer = TurretDoer(self.hby,
@@ -205,6 +207,7 @@ class Vault(doing.DoDoer):
             self.mbx,
             self.registry_evidence,
             self.ipex_outbox,
+            self.dhke,
             kraming.Pruner(self.kramer, tock=1.0),
             self.toast_doer,
         ]
