@@ -945,7 +945,8 @@ def admit(vault, hab, grant_said, message='', *, send=False):
         # Save consent before the native builder can create an AX anchor.
         vault.db.receipts.put((hab.pre, grant_said), receipt)
         if vault.hby.db.erpy.get((grant_said,)) is None:
-            exn, atc = ipexing.admit(hab, message, grant, kind=kering.Kinds.json)
+            exn, atc = ipexing.admit(hab, message, grant, kind=kering.Kinds.json,
+                                     blinders=auxiliary.grant_blinders(vault, grant))
             prepare(vault, hab, exn, atc)
     elif send and not receipt.send:
         receipt.send = True

@@ -207,6 +207,23 @@ def derived_blinders(vault, acdc, updates, attached):
     return list(found.values())
 
 
+def grant_blinders(vault, grant):
+    """Salt-derived proofs for a Grant's registry nodes, excluding BLIDs the Grant discloses."""
+    proofs = []
+    for nest in exchanging.loadParsedNestedSubstreams(vault.hby, grant.said):
+        acdc = nest.serder
+        if acdc.regid:
+            attached = {proof.said for proof in nest_proofs(nest)}
+            proofs.extend(derived_blinders(vault, acdc, registry_updates(vault, acdc.regid), attached))
+    return proofs
+
+
+def forget_issuee_rounds(vault, regk, issuer):
+    """Delete the holder rounds a deleted credential could have used."""
+    for keys, _ in issuee_rounds(vault, regk, issuer):
+        vault.db.dhke.rem(keys=keys)
+
+
 def issuer_applicable(vault, hab, grant):
     """True when this wallet should run DHKE for an outgoing Grant it delivers over the network."""
     origins = grant.sad.get('a', {}).get('o') if grant.route == '/ipex/grant' else None

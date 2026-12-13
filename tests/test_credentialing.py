@@ -1292,7 +1292,8 @@ def test_accepted_credential_retains_admit_after_revocation(ipex_vaults, monkeyp
     if saved_receipt != 'legacy':
         assert receiver.vault.db.receipts.get((holder.pre, grant.said)).status == 'accepted'
     # Recovery preserves past acceptance; the old disclosure cannot reveal the new state.
-    assert credentialing.credential(receiver.vault, credential.said)['status']['et'] == 'unknown'
+    status = credentialing.credential(receiver.vault, credential.said)['status']
+    assert status['et'] == 'unknown' and status['reason'] == 'no_shared_salt'
     restored, atc = ipexing.admit(receiver.vault, holder, grant.said)
     assert restored.raw + atc == retained
     assert ipexing.prepare(receiver.vault, holder, restored, atc) == retained

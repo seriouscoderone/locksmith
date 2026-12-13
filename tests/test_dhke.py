@@ -793,3 +793,114 @@ def test_failing_rearm_after_restart_backs_off(ipex_vaults, monkeypatch, fast_dh
     clock[0] += 10
     _run(network, pair.sender, turns=8)
     assert len(builds) == 2
+
+
+from hio.base import doing as _d
+from locksmith.core import credentialing as _cred
+
+
+def _revoke_and_sync(pair):
+    doer = _cred.RevokeCredentialDoer(pair.sender, pair.said)
+    _d.Doist(doers=[doer], tock=0.03125, limit=31).do()
+    assert doer.done and not doer.deeds
+    update = pair.sender.vault.rgy.store.event(pair.sender.vault.db.issued.get((pair.said,)).update)
+    _deliver_ipex(pair.receiver.vault, pair.issuer.replay(gvrsn=kering.Vrsn_2_0))
+    pair.receiver.vault.rgy.store.accept(pair.regk, 2, update)
+    return update
+
+
+def test_holder_sees_revoked_after_dhke_and_after_reopen(ipex_vaults, monkeypatch):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'revoked')
+    grant = _send_grant(pair, network)
+    _accept(pair, grant, network)
+    assert _cred.credential(pair.receiver.vault, pair.said)['status']['et'] == 'issued'
+    _revoke_and_sync(pair)
+    assert _cred.credential(pair.sender.vault, pair.said)['status']['et'] == 'revoked'
+    assert _cred.credential(pair.receiver.vault, pair.said)['status']['et'] == 'revoked'
+    pair.receiver.close_vault()
+    reopened = ipex_vaults('revoked-holder')
+    assert _cred.credential(reopened.vault, pair.said)['status']['et'] == 'revoked'
+
+
+def test_revocation_without_salt_still_revokes_and_warns(ipex_vaults, monkeypatch, caplog):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'nosalt')
+    monkeypatch.setattr(auxiliary, 'issuer_applicable', lambda *a: False)  # an issuer without DHKE
+    grant = _send_grant(pair, network)
+    _accept(pair, grant, network)
+    # credentialing logs through a hio ogler logger: propagate=False, level CRITICAL. caplog's
+    # handler sits on the root logger, so attach it to this logger directly.
+    level = _cred.logger.level
+    _cred.logger.addHandler(caplog.handler)
+    _cred.logger.setLevel(logging.WARNING)
+    try:
+        _revoke_and_sync(pair)
+    finally:
+        _cred.logger.removeHandler(caplog.handler)
+        _cred.logger.setLevel(level)
+    assert 'without a shared salt' in caplog.text
+    assert _cred.credential(pair.sender.vault, pair.said)['status']['et'] == 'revoked'
+    status = _cred.credential(pair.receiver.vault, pair.said)['status']
+    assert status['et'] == 'unknown' and status['reason'] == 'no_shared_salt'
+    sent = _cred.credential(pair.sender.vault, pair.said, grant_said=grant.said)['status']
+    assert 'reason' not in sent                  # the issuer's view of its own Grant
+
+
+def test_foreign_issuer_round_is_ignored(ipex_vaults, monkeypatch):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'planted')
+    monkeypatch.setattr(auxiliary, 'issuer_applicable', lambda *a: False)  # an issuer without DHKE
+    grant = _send_grant(pair, network)
+    _accept(pair, grant, network)
+    _revoke_and_sync(pair)
+    # A round any Grant sender could plant by naming this registry in its own Grant.
+    planted = (pair.regk, 'Eplanted', auxiliary.ISSUEE)
+    pair.receiver.vault.db.dhke.put(planted, auxiliary.DhkeRound(
+        role='issuee', grant='Eplanted', peer=pair.holder.pre,
+        salt=auxiliary.seal_salt(pair.receiver.vault, Salter())))
+    status = _cred.credential(pair.receiver.vault, pair.said)['status']
+    assert status['et'] == 'unknown' and status['reason'] == 'no_shared_salt'
+    assert pair.receiver.vault.db.dhke.get(planted).derived == {}
+
+
+def test_regrant_after_spurn_uses_newest_salt(ipex_vaults, monkeypatch, fast_dhke):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'regrant')
+    first = _send_grant(pair, network)
+    _run(network, pair.receiver, pair.sender)           # reply delivered by DhkeDoer
+    _ipexing.respond(pair.receiver.vault, first.said, 'Spurn')
+    _run(network, pair.receiver, pair.sender)
+    second = _send_grant(pair, network)
+    _accept(pair, second, network)
+    assert _issuer_round(pair, first).salt and _issuer_round(pair, second).salt
+    newest = auxiliary.issuer_salt(pair.sender.vault, pair.regk).qb64
+    assert newest == auxiliary.open_salt(pair.sender.vault, _issuer_round(pair, second).salt).qb64
+    _revoke_and_sync(pair)
+    assert _cred.credential(pair.receiver.vault, pair.said)['status']['et'] == 'revoked'
+
+
+def test_derived_blinders_are_deduplicated(ipex_vaults, monkeypatch):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'dedup')
+    grant = _send_grant(pair, network)
+    _accept(pair, grant, network)
+    update = _revoke_and_sync(pair)
+    held = _holder_round(pair, grant)
+    twin = auxiliary.DhkeRound(role='issuee', grant='Etwin', peer=held.peer, salt=held.salt)
+    pair.receiver.vault.db.dhke.put((pair.regk, 'Etwin', 'issuee'), twin)
+    acdc = _cred.SerderACDC(sad=_cred.credential(pair.receiver.vault, pair.said)['sad'])
+    proofs = auxiliary.derived_blinders(pair.receiver.vault, acdc, [update], set())
+    assert [proof.said for proof in proofs] == [update.sad['b']]
+    assert auxiliary.derived_blinders(pair.receiver.vault, acdc, [update], set())[0].said == update.sad['b']
+    assert auxiliary.derived_blinders(pair.receiver.vault, acdc, [update], {update.sad['b']}) == []
+
+
+def test_deleting_received_credential_forgets_its_salts(ipex_vaults, monkeypatch):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'forget')
+    grant = _send_grant(pair, network)
+    _accept(pair, grant, network)
+    assert auxiliary.issuee_rounds(pair.receiver.vault, pair.regk, pair.issuer.pre)
+    assert _cred.delete_credential(pair.receiver.vault, pair.said, received=True)
+    assert auxiliary.issuee_rounds(pair.receiver.vault, pair.regk, pair.issuer.pre) == []
