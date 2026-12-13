@@ -1687,3 +1687,33 @@ def test_grant_with_two_registries_establishes_a_salt_for_each(ipex_vaults, monk
         salts[key] = auxiliary.open_salt(pair.sender.vault, issuer.salt).qb64
         assert salts[key] == auxiliary.open_salt(pair.receiver.vault, held[key].salt).qb64
     assert salts[regk] != salts[pair.regk]                           # a fresh key pair per registry
+
+
+def test_resent_grant_skips_the_query_once_its_rounds_are_closed(ipex_vaults, monkeypatch, caplog, fast_dhke):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'grant-retry')
+    real_answer = auxiliary.LocksmithAuxiliaryHandler._answer
+    monkeypatch.setattr(auxiliary.LocksmithAuxiliaryHandler, '_answer', lambda self, q, k: None)
+    grant = _send_grant(pair, network)
+    built = []
+    real_query = auxiliary.issuer_query
+
+    def counting(vault, hab, grant):
+        built.append(grant.said)
+        return real_query(vault, hab, grant)
+    monkeypatch.setattr(auxiliary, 'issuer_query', counting)
+    ipexing.retry(pair.sender.vault, grant.said)                 # positive control: the round is open
+    network.run(pair.sender)
+    assert built == [grant.said]
+    assert pair.sender.vault.db.outbox.get((grant.said,)).status == 'submitted'
+    monkeypatch.setattr(auxiliary.LocksmithAuxiliaryHandler, '_answer', real_answer)
+    _query_to_holder(pair, grant)                                # the holder answers now
+    _deliver_ipex(pair.sender.vault, _holder_round(pair, grant).reply.encode())
+    assert _issuer_round(pair, grant).salt and not _issuer_round(pair, grant).sk_cipher
+    built.clear()
+    ipexing.retry(pair.sender.vault, grant.said)
+    with debug_capture(caplog):
+        network.run(pair.sender)
+    assert pair.sender.vault.db.outbox.get((grant.said,)).status == 'submitted'
+    assert built == []
+    assert 'DHKE query was not added' not in caplog.text

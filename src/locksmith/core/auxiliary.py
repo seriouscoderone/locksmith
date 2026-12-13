@@ -201,6 +201,17 @@ def issuer_query(vault, hab, grant):
     return bytes(serder.raw) + bytes(atc)
 
 
+def issuer_rounds_closed(vault, grant):
+    """True when the Grant has issuer rounds and every one is closed, so a resent Grant needs no query.
+
+    keripy refuses to rebuild the query of an answered round ("already has a reply").
+    """
+    xid = exchange_id(grant)
+    mine = [record for keys, record in round_items(vault)
+            if keys[1] == xid and keys[2] == ISSUER and record.grant == grant.said]
+    return bool(mine) and not any(record.sk_cipher for record in mine)
+
+
 def issuee_rounds(vault, regk, issuer):
     """This holder's rounds for a registry, answered for queries from that registry's issuer.
 

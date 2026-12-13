@@ -1304,7 +1304,9 @@ class SendIpexDoer(credentialing.CredentialUpdateDoer):
                     stream.extend(reply)
             stream.extend(exchanging.serializeMessage(self.vault.hby, self.said))
             try:
-                if auxiliary.issuer_applicable(self.vault, self.hab, self.serder):
+                # A retry of a Grant whose rounds are all closed carries no query.
+                if (auxiliary.issuer_applicable(self.vault, self.hab, self.serder)
+                        and not auxiliary.issuer_rounds_closed(self.vault, self.serder)):
                     # Same delivery as the Grant, after it, so the holder parses the Grant first.
                     stream.extend(auxiliary.issuer_query(self.vault, self.hab, self.serder))
             except Exception as ex:
