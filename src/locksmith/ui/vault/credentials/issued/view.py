@@ -134,8 +134,13 @@ class ViewIssuedCredentialDialog(LocksmithDialog):
         details.addWidget(QLabel('Authentication: ' + {'anchor': 'Issuer KEL anchor',
             'signature': 'Issuer signature', 'registry': 'Registry'}.get(auth, 'Not currently verified')))
         if not self.received and not self.grant_said and self.credential['sad'].get('rd'):
-            details.addWidget(QLabel('Key exchange: ' + auxiliary.issuer_dhke_state(
-                self.app.vault, self.credential['sad']['rd'])))
+            try:
+                state = auxiliary.issuer_dhke_state(self.app.vault, self.credential['sad']['rd'])
+            except Exception as ex:
+                # DHKE rounds hold secrets, so log the exception type only.
+                logger.warning('Key exchange state could not be read: %s', type(ex).__name__)
+                state = 'not applicable'
+            details.addWidget(QLabel('Key exchange: ' + state))
         for label, pre in (('Issuer AID', self.credential['sad']['i']),
                            ('Credential subject AID', self.credential['subject']),
                            ('Received by AID', self.credential['recipient'] if self.received else None)):

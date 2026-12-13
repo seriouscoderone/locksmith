@@ -218,8 +218,8 @@ def accepted_registries(vault):
                 acdc = nest.serder
                 if acdc.proto == kering.Protocols.acdc and acdc.said == keys[0] and acdc.regid:
                     regks.add(acdc.regid)
-        except Exception:
-            logger.exception('Accepted credential %s could not be read', keys[0])
+        except Exception as ex:
+            logger.warning('Accepted credential %s could not be read: %s', keys[0], type(ex).__name__)
     return regks
 
 
@@ -384,9 +384,9 @@ class LocksmithAuxiliaryHandler(auxing.AuxiliaryHandler):
         if route == auxing.DHKE_ROUTE and self.vault is not None:
             try:
                 self._answer(serder, registries)
-            except Exception:
+            except Exception as ex:
                 # Parser.parse() swallows hook errors silently; keep a record.
-                logger.exception('DHKE reply could not be prepared')
+                logger.warning('DHKE reply could not be prepared: %s', type(ex).__name__)
         return registries
 
     def processReply(self, *, serder, route, **kwa):
@@ -396,8 +396,8 @@ class LocksmithAuxiliaryHandler(auxing.AuxiliaryHandler):
         if route == auxing.DHKE_ROUTE and self.vault is not None:
             try:
                 self._establish(serder.ked['a']['x'], registries)
-            except Exception:
-                logger.exception('DHKE reply could not be stored')
+            except Exception as ex:
+                logger.warning('DHKE reply could not be stored: %s', type(ex).__name__)
         return registries
 
     def _rearm(self, reply):
@@ -422,8 +422,8 @@ class LocksmithAuxiliaryHandler(auxing.AuxiliaryHandler):
             hab = self.hby.habByPre(grant.pre)
             if hab is not None:
                 issuer_query(self.vault, hab, grant)
-        except Exception:
-            logger.exception('DHKE query could not be re-armed')
+        except Exception as ex:
+            logger.warning('DHKE query could not be re-armed: %s', type(ex).__name__)
 
     def _answer(self, query, issuer_keys):
         xid = query.ked['q']['x']

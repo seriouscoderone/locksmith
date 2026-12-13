@@ -12,7 +12,7 @@ from hio.base import doing
 from keri import kering
 from keri.acdc import Regery, acdcmap, blindate, dhkeQuery, grant as ipexGrant, loadHandlers, regcept
 from keri.app import habbing
-from keri.core import Blinder, Diger, Encrypter, Number, Salter
+from keri.core import Blinder, Diger, Encrypter, Number, Salter, SerderKERI
 from keri.core.signing import Matter, MtrDex
 from keri.help import helping
 
@@ -259,9 +259,10 @@ def test_hook_errors_are_logged_not_raised(ipex_vaults, monkeypatch, caplog):
     def broken(*args, **kwa):
         raise OSError('disk full')
     monkeypatch.setattr(pair.receiver.vault.db.dhke, 'pin', broken)
-    with caplog.at_level(logging.ERROR, logger='locksmith.core.auxiliary'):
+    with caplog.at_level(logging.WARNING, logger='locksmith.core.auxiliary'):
         _query_to_holder(pair, grant)
-    assert 'DHKE reply could not be prepared' in caplog.text
+    assert 'DHKE reply could not be prepared: OSError' in caplog.text
+    assert _holder_round(pair, grant) is None
     assert (auxiliary.exchange_id(grant), '/ipex/dhke') in pair.receiver.vault.auxiliary.requests
 
 
@@ -993,8 +994,10 @@ def test_unreadable_salt_does_not_block_revocation(ipex_vaults, monkeypatch, cap
     _accept(pair, grant, network)
     assert _issuer_round(pair, grant).salt
 
+    secret = Salter().qb64
+
     def unreadable(vault, regk):
-        raise ValueError('decryption failed')
+        raise leaky_error(secret)
 
     monkeypatch.setattr(auxiliary, 'issuer_salt', unreadable)
     level = credentialing.logger.level
@@ -1009,21 +1012,27 @@ def test_unreadable_salt_does_not_block_revocation(ipex_vaults, monkeypatch, cap
     assert credentialing.credential(pair.sender.vault, pair.said)['status']['et'] == 'revoked'
     assert 'without a shared salt' in caplog.text
     assert 'Credential revocation failed' not in caplog.text
+    assert f'The shared salt for {pair.said} could not be read: ConversionError' in caplog.text
+    assert_no_secret([secret], caplog.text)
 
 
-def test_unreadable_holder_round_degrades_to_unknown(ipex_vaults, monkeypatch):
+def test_unreadable_holder_round_degrades_to_unknown(ipex_vaults, monkeypatch, caplog):
     network = Network(monkeypatch)
     pair = issued_pair(ipex_vaults, network, 'badround')
     grant = _send_grant(pair, network)
     _accept(pair, grant, network)
     _revoke_and_sync(pair)
+    secret = Salter().qb64
 
     def undecryptable(vault, stored):
-        raise ValueError('decryption failed')
+        raise leaky_error(secret)
 
     monkeypatch.setattr(auxiliary, 'open_salt', undecryptable)
-    listed = credentialing.credentials(pair.receiver.vault, received=True)
+    with debug_capture(caplog):
+        listed = credentialing.credentials(pair.receiver.vault, received=True)
     assert [entry['status']['et'] for entry in listed] == ['unknown']
+    assert f'Derived registry proofs for {pair.said} could not be read: ConversionError' in caplog.text
+    assert_no_secret([secret], caplog.text)
 
 
 def test_received_credential_whose_view_crashes_can_be_deleted(ipex_vaults, monkeypatch):
@@ -1388,3 +1397,130 @@ def test_failed_admit_delivery_leaves_the_reply_unsent(ipex_vaults, monkeypatch)
     network.run(pair.receiver, turns=8)
     assert pair.receiver.vault.db.outbox.get((admit.said,)).status == 'failed'
     assert not _holder_round(pair, grant).reply_sent
+
+
+def leaky_error(secret):
+    """keripy's Matter._exfil error for corrupt secret material quotes the material."""
+    return kering.ConversionError(f'Invalid Base64 material = {secret}.')
+
+
+def test_query_hook_failure_is_logged_by_type_and_not_raised(ipex_vaults, monkeypatch, caplog):
+    pair = issued_pair(ipex_vaults, Network(monkeypatch), 'hook-query-error')
+    grant = prepared_grant(pair)
+    stream = auxiliary.issuer_query(pair.sender.vault, pair.issuer, grant)
+    query = SerderKERI(raw=bytearray(stream))
+    registries = {pair.regk: query.ked['q']['pk'][pair.regk]}
+    # Called directly, not through the parser, which would swallow an escaping error. keripy's
+    # vetting is not under test here, so its result is fixed.
+    monkeypatch.setattr(auxiliary.auxing.AuxiliaryHandler, 'processQuery', lambda self, **kwa: registries)
+    secret = Salter().qb64
+
+    def corrupt(*args, **kwa):
+        raise leaky_error(secret)
+    monkeypatch.setattr(auxiliary, 'derive_salt', corrupt)
+    with debug_capture(caplog):
+        result = pair.receiver.vault.auxiliary.processQuery(serder=query, route=auxiliary.auxing.DHKE_ROUTE)
+    assert result == registries
+    assert _holder_round(pair, grant) is None
+    assert 'DHKE reply could not be prepared: ConversionError' in caplog.text
+    assert_no_secret([secret], caplog.text)
+
+
+def test_reply_hook_failure_is_logged_by_type_and_not_raised(ipex_vaults, monkeypatch, caplog):
+    pair = issued_pair(ipex_vaults, Network(monkeypatch), 'hook-reply-error')
+    grant = prepared_grant(pair)
+    _query_to_holder(pair, grant)
+    reply = SerderKERI(raw=bytearray(_holder_round(pair, grant).reply.encode()))
+    registries = {pair.regk: reply.ked['a']['pk'][pair.regk]}
+    monkeypatch.setattr(auxiliary.auxing.AuxiliaryHandler, 'processReply', lambda self, **kwa: registries)
+    before = _issuer_round(pair, grant)
+    secret = Salter().qb64
+
+    def corrupt(vault, stored):
+        raise leaky_error(secret)
+    monkeypatch.setattr(auxiliary, 'open_key', corrupt)
+    with debug_capture(caplog):
+        result = pair.sender.vault.auxiliary.processReply(serder=reply, diger=None,
+                                                          route=auxiliary.auxing.DHKE_ROUTE)
+    assert result == registries
+    after = _issuer_round(pair, grant)
+    assert after.sk_cipher == before.sk_cipher and after.salt == ''      # still open, nothing stored
+    assert 'DHKE reply could not be stored: ConversionError' in caplog.text
+    assert_no_secret([secret], caplog.text)
+
+
+def test_rearm_failure_is_logged_by_type(ipex_vaults, monkeypatch, caplog):
+    pair = issued_pair(ipex_vaults, Network(monkeypatch), 'hook-rearm-error')
+    grant = prepared_grant(pair)
+    _query_to_holder(pair, grant)
+    pair.sender.vault.auxiliary.clear(grant)               # as after a restart
+    secret = Salter().qb64
+
+    def corrupt(vault, hab, grant):
+        raise leaky_error(secret)
+    monkeypatch.setattr(auxiliary, 'issuer_query', corrupt)
+    with debug_capture(caplog):
+        _deliver_ipex(pair.sender.vault, _holder_round(pair, grant).reply.encode())
+    assert 'DHKE query could not be re-armed: ConversionError' in caplog.text
+    assert_no_secret([secret], caplog.text)
+
+
+def test_dhke_doer_logs_failures_by_type_only(ipex_vaults, monkeypatch, caplog, fast_dhke):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'doer-logs')
+    grant = _send_grant(pair, network)                     # an open issuer round, an unsent holder reply
+    issuer, holder = pair.sender.vault.dhke, pair.receiver.vault.dhke
+    secret = Salter().qb64
+
+    def corrupt(*args, **kwa):
+        raise leaky_error(secret)
+
+    def corrupt_delivery(*args, **kwa):
+        raise leaky_error(secret)
+        yield  # a generator, like deliver()
+    acdc = SimpleNamespace(proto=kering.Protocols.acdc, regid=pair.regk, israid=pair.issuer.pre, said='Eacdc')
+    escrowed = auxiliary.auxing.PendingGrant(SimpleNamespace(said='Eescrowed', sad={'ri': pair.holder.pre}),
+                                             (SimpleNamespace(serder=acdc),), helping.nowUTC())
+    with debug_capture(caplog):
+        with monkeypatch.context() as patch:
+            patch.setattr(ipexing, 'expiry_error', corrupt)
+            issuer.cleanup()
+        with monkeypatch.context() as patch:
+            patch.setattr(fast_dhke.DhkeDoer, '_holder_grant_closed', corrupt)
+            holder.cleanup()
+        with monkeypatch.context() as patch:
+            patch.setattr(fast_dhke.DhkeDoer, '_issuer', corrupt)
+            list(issuer.jobs())
+        with monkeypatch.context() as patch:
+            patch.setattr(fast_dhke.DhkeDoer, '_holder', corrupt)
+            list(holder.jobs())
+        with monkeypatch.context() as patch:
+            patch.setattr(auxiliary, 'issuer_query', corrupt)
+            pair.sender.vault.auxiliary.clear(grant)       # keripy's round is gone, as after a restart
+            list(issuer.jobs())
+        with monkeypatch.context() as patch:
+            patch.setattr(fast_dhke.DhkeDoer, 'cleanup', corrupt)
+            network.run(pair.sender, turns=4)
+        with monkeypatch.context() as patch:
+            patch.setattr(ipexing, 'deliver', corrupt_delivery)
+            network.run(pair.receiver, turns=4)
+        with monkeypatch.context() as patch:
+            patch.setattr(auxiliary, 'derived_blinders', corrupt)
+            patch.setitem(pair.receiver.vault.auxiliary.grants, 'Eescrowed', escrowed)
+            holder.finish_pending_grants()
+        with monkeypatch.context() as patch:
+            patch.setattr(auxiliary.exchanging, 'loadParsedNestedSubstreams', corrupt)
+            patch.setattr(pair.receiver.vault.db.accepted, 'getTopItemIter',
+                          lambda *args, **kwa: iter([(('Eaccepted',), SimpleNamespace(grant='Egrant'))]))
+            auxiliary.accepted_registries(pair.receiver.vault)
+    xid = auxiliary.exchange_id(grant)
+    for message in (f'DHKE issuer round for Grant {grant.said} could not be closed',
+                    f'DHKE holder rounds for Grant {grant.said} could not be pruned',
+                    f'DHKE query for exchange {xid} could not be prepared',
+                    f'DHKE reply for Grant {grant.said} could not be prepared',
+                    f'DHKE query for exchange {xid} could not be re-armed; backing off',
+                    'DHKE upkeep failed', 'DHKE delivery failed; it will be retried',
+                    'Escrowed Grant Eescrowed could not be retried', 'Accepted credential Eaccepted could not be read'):
+        assert f'{message}: ConversionError' in caplog.text, message
+    assert 'Traceback' not in caplog.text
+    assert_no_secret([secret], caplog.text)

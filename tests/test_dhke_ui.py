@@ -10,12 +10,13 @@ from locksmith.core import auxiliary, credentialing, ipexing
 from locksmith.ui.vault.credentials import presentation
 from locksmith.ui.vault.credentials.issued.revoke import RevokeCredentialDialog
 from locksmith.ui.vault.credentials.issued.view import ViewIssuedCredentialDialog
+from locksmith.ui.vault.credentials.received import accept_grant
 from locksmith.ui.vault.credentials.received.accept_grant import AcceptGrantDialog
 from locksmith.ui.vault.credentials.received.list import ReceivedCredentialsListPage
 from locksmith.db.basing import DhkeRound, LocksmithBaser
 from dhke_harness import Network, issued_pair, prepared_grant
 from test_credentialing import _issue
-from test_dhke import _accept, _run, _send_grant
+from test_dhke import _accept, _revoke_and_sync, _run, _send_grant, assert_no_secret, debug_capture, seed_raw_round
 from test_keri_v2_compat import _deliver_ipex, ipex_vaults as ipex_vaults
 
 NOTE = "This issuer doesn't support revocation visibility"
@@ -276,3 +277,67 @@ def test_accept_dialog_stops_listening_when_closed(ipex_vaults, monkeypatch, qap
     dialog.close()
     pair.receiver.vault.signals.emit_doer_event('Dhke', 'established', {'grant': grant.said, 'role': 'issuee'})
     assert hidden == []
+
+
+def test_accept_dialog_opens_over_an_undecodable_round(ipex_vaults, monkeypatch, qapp):
+    pair = issued_pair(ipex_vaults, Network(monkeypatch), 'ui-undecodable')
+    grant = prepared_grant(pair)
+    seed_raw_round(pair.receiver.vault, (pair.regk, auxiliary.exchange_id(grant), auxiliary.ISSUEE),
+                   [Salter().qb64])
+    dialog = AcceptGrantDialog(app=pair.receiver, parent=QWidget(), grant_said=grant.said, save=False)
+    dialog.show()
+    assert any(NOTE in text for text in _labels(dialog))      # no usable round for this Grant
+    assert dialog.admit_button.isEnabled()
+
+
+def test_failing_dhke_reads_degrade_the_views(ipex_vaults, monkeypatch, qapp, caplog):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'ui-readfail')
+    grant = prepared_grant(pair)                      # no key exchange, so the holder gets a reason
+    regrant = prepared_grant(pair)
+    ipexing.admit(pair.receiver.vault, pair.holder, grant.said)
+    _revoke_and_sync(pair)
+    assert credentialing.credential(pair.receiver.vault, pair.said)['status']['reason'] == 'no_shared_salt'
+    secret = Salter().qb64
+
+    def broken(*args, **kwa):
+        raise ValueError(f'Invalid schema type=<list> of value=[{secret!r}]')
+    for name in ('holder_dhke_state', 'issuer_dhke_state', 'issuee_rounds'):
+        monkeypatch.setattr(auxiliary, name, broken)
+    views = []  # kept referenced until teardown; see test_view_dialogs_show_status_detail_and_key_exchange
+    with debug_capture(caplog):
+        dialog = AcceptGrantDialog(app=pair.receiver, parent=QWidget(), grant_said=regrant.said, save=False)
+        dialog.show()
+        assert not any(NOTE in text for text in _labels(dialog))
+        views.append(ViewIssuedCredentialDialog('', pair.sender, pair.said))
+        assert [text for text in _all_labels(views[0]) if text.startswith('Key exchange:')] \
+            == ['Key exchange: not applicable']
+        listed = credentialing.credentials(pair.receiver.vault, received=True)
+    assert [entry['status'] for entry in listed] == [{'et': 'unknown', 'dt': ''}]
+    assert_no_secret([secret], caplog.text)
+
+
+def test_accept_dialog_shows_no_unexpected_error_text(ipex_vaults, monkeypatch, qapp, caplog):
+    pair = issued_pair(ipex_vaults, Network(monkeypatch), 'ui-errortext')
+    grant = prepared_grant(pair)
+    secret = Salter().qb64
+    shown = []
+
+    def leaky(*args, **kwa):
+        raise kering.ConversionError(f'Invalid Base64 material = {secret}.')
+    monkeypatch.setattr(accept_grant.ipexing, 'admit', leaky)
+    with debug_capture(caplog):
+        for save in (True, False):
+            dialog = AcceptGrantDialog(app=pair.receiver, parent=QWidget(), grant_said=grant.said, save=save)
+            monkeypatch.setattr(dialog, 'show_error', shown.append)
+            dialog._save_admit_sync() if save else dialog._send_admit_async()
+    assert shown == ['Failed to accept credential.', 'Failed to submit acknowledgment.']
+    assert_no_secret([secret], caplog.text)
+
+    def refused(*args, **kwa):
+        raise kering.ValidationError('Grant is not addressed to the selected identifier')
+    monkeypatch.setattr(accept_grant.ipexing, 'admit', refused)
+    dialog = AcceptGrantDialog(app=pair.receiver, parent=QWidget(), grant_said=grant.said, save=True)
+    monkeypatch.setattr(dialog, 'show_error', shown.append)
+    dialog._save_admit_sync()
+    assert shown[-1] == 'Failed to accept credential: Grant is not addressed to the selected identifier'

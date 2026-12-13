@@ -172,9 +172,9 @@ def credential_state(vault, acdc, blinder=None, *, blinders=None):
     given = [proof for proof in given if proof is not None]
     try:
         given.extend(auxiliary.derived_blinders(vault, acdc, updates, attached))
-    except Exception:
+    except Exception as ex:
         # Best effort: without derived proofs the state degrades to unknown, never to a false value.
-        logger.exception('Derived registry proofs for %s could not be read', acdc.said)
+        logger.warning('Derived registry proofs for %s could not be read: %s', acdc.said, type(ex).__name__)
     try:
         return regeventing.vetBinds(rip=rip, updates=updates, db=vault.hby.db,
                                    acdc=acdc, target=acdc.said, blinders=given)
@@ -276,9 +276,13 @@ def credential(vault, said, received=False, *, grant_said=None):
         status = {'et': 'pending', 'dt': ''}
     except kering.ValidationError:
         status = {'et': 'unknown', 'dt': ''}
-    if (holder and status['et'] == 'unknown' and acdc.regid
-            and not auxiliary.issuee_rounds(vault, acdc.regid, acdc.israid)):
-        status['reason'] = 'no_shared_salt'
+    if holder and status['et'] == 'unknown' and acdc.regid:
+        try:
+            if not auxiliary.issuee_rounds(vault, acdc.regid, acdc.israid):
+                status['reason'] = 'no_shared_salt'
+        except Exception as ex:
+            # The reason is only a hint; never let it hide the credential. Type only: rounds hold secrets.
+            logger.warning('DHKE rounds for %s could not be read: %s', acdc.said, type(ex).__name__)
     schema = acdc.schema
     schemer = (scheming.Schemer(sed=schema) if isinstance(schema, Mapping)
                else vault.hby.db.schema.get(keys=(schema,)))
@@ -815,9 +819,9 @@ class RevokeCredentialDoer(CredentialUpdateDoer):
                     raise kering.ValidationError('Wait for verified issuance before revoking')
                 try:
                     salt = auxiliary.issuer_salt(self.vault, acdc.regid)
-                except Exception:
+                except Exception as ex:
                     # Revocation must never depend on DHKE; log the SAID only, never the salt.
-                    logger.exception('The shared salt for %s could not be read', acdc.said)
+                    logger.warning('The shared salt for %s could not be read: %s', acdc.said, type(ex).__name__)
                     salt = None
                 if salt is None:
                     logger.warning('Revoking %s without a shared salt; the holder will not see this revocation',

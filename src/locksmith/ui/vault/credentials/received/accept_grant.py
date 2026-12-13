@@ -213,8 +213,14 @@ class AcceptGrantDialog(LocksmithDialog):
                                   "If it is revoked later, you won't see it.")
         self.dhke_notice.setWordWrap(True)
         self.dhke_notice.setStyleSheet(f'color: {colors.WARNING_TEXT};')
-        self.dhke_notice.setVisible(not self.save and grant is not None
-                                    and auxiliary.holder_dhke_state(self.vault, grant, nests=self.nests) == 'none')
+        try:
+            missing = (not self.save and grant is not None
+                       and auxiliary.holder_dhke_state(self.vault, grant, nests=self.nests) == 'none')
+        except Exception as ex:
+            # The note is only a hint; never block Add credential. Type only: DHKE rounds hold secrets.
+            logger.warning('Key exchange state could not be read: %s', type(ex).__name__)
+            missing = False
+        self.dhke_notice.setVisible(missing)
         layout.addWidget(self.dhke_notice)
         if not self.schema or self.authentication == 'unverified':
             warning = QLabel('Load the schema before adding this credential.' if not self.schema else
@@ -333,8 +339,11 @@ class AcceptGrantDialog(LocksmithDialog):
             self.vault.signals.emit_doer_event("Ipex", "accepted", {'said': serder.said})
             self._save_admit_to_file(serder.said, stream)
         except Exception as error:
-            logger.exception("Failed to accept credential")
-            self.show_error(f"Failed to accept credential: {error}")
+            # Only Locksmith's own refusals are written for people. Other errors can quote
+            # wallet secrets (keripy's ConversionError quotes the material), so show and log less.
+            logger.warning('Failed to accept credential: %s', type(error).__name__)
+            self.show_error(f"Failed to accept credential: {error}" if isinstance(error, kering.ValidationError)
+                            else "Failed to accept credential.")
             self._reset_button()
 
     def _send_admit_async(self):
@@ -364,8 +373,9 @@ class AcceptGrantDialog(LocksmithDialog):
                 self._on_doer_event('Ipex', 'send_failed',
                                     {'said': self._pending_said, 'error': record.error})
         except Exception as error:
-            logger.exception("Failed to submit credential acknowledgment")
-            self.show_error(f"Failed to submit acknowledgment: {error}")
+            logger.warning('Failed to submit credential acknowledgment: %s', type(error).__name__)
+            self.show_error(f"Failed to submit acknowledgment: {error}" if isinstance(error, kering.ValidationError)
+                            else "Failed to submit acknowledgment.")
             self._reset_button()
             receipt = self.vault.db.receipts.get((self.recipient, self.grant_said))
             if receipt is not None and receipt.send:

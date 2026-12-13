@@ -51,10 +51,10 @@ class DhkeDoer(doing.DoDoer):
                 for job in self.jobs():
                     try:
                         yield from job
-                    except Exception:
-                        logger.exception('DHKE delivery failed; it will be retried')
-            except Exception:
-                logger.exception('DHKE upkeep failed')
+                    except Exception as ex:
+                        logger.warning('DHKE delivery failed; it will be retried: %s', type(ex).__name__)
+            except Exception as ex:
+                logger.warning('DHKE upkeep failed: %s', type(ex).__name__)
             yield self.Tock
 
     def cue_decks(self):
@@ -112,8 +112,8 @@ class DhkeDoer(doing.DoDoer):
                 elif (hby.db.erpy.get(keys=(grant_said,)) is not None
                       or ipexing.expiry_error(self.vault, grant)):
                     self._close(entries)  # Admitted, spurned or expired: the private key is no longer needed.
-            except Exception:
-                logger.exception('DHKE issuer round for Grant %s could not be closed', grant_said)
+            except Exception as ex:
+                logger.warning('DHKE issuer round for Grant %s could not be closed: %s', grant_said, type(ex).__name__)
         in_use = None
         for grant_said, entries in holder.items():
             try:
@@ -127,8 +127,8 @@ class DhkeDoer(doing.DoDoer):
                     elif not record.reply_sent:
                         record.reply_sent = True  # Kept for an accepted credential; nothing left to deliver.
                         db.dhke.pin(keys, record)
-            except Exception:
-                logger.exception('DHKE holder rounds for Grant %s could not be pruned', grant_said)
+            except Exception as ex:
+                logger.warning('DHKE holder rounds for Grant %s could not be pruned: %s', grant_said, type(ex).__name__)
 
     def accepted_registries(self):
         """``auxiliary.accepted_registries``, re-parsed only when the accepted credentials change.
@@ -191,16 +191,16 @@ class DhkeDoer(doing.DoDoer):
         for xid, entries in issuer.items():
             try:
                 job = self._issuer(xid, entries)
-            except Exception:
-                logger.exception('DHKE query for exchange %s could not be prepared', xid)
+            except Exception as ex:
+                logger.warning('DHKE query for exchange %s could not be prepared: %s', xid, type(ex).__name__)
                 continue
             if job is not None:
                 yield job
         for grant_said, entries in holder.items():
             try:
                 job = self._holder(grant_said, entries)
-            except Exception:
-                logger.exception('DHKE reply for Grant %s could not be prepared', grant_said)
+            except Exception as ex:
+                logger.warning('DHKE reply for Grant %s could not be prepared: %s', grant_said, type(ex).__name__)
                 continue
             if job is not None:
                 yield job
@@ -243,8 +243,8 @@ class DhkeDoer(doing.DoDoer):
             self.rearm_tried.add(xid)
             try:
                 auxiliary.issuer_query(self.vault, hab, grant)
-            except Exception:
-                logger.exception('DHKE query for exchange %s could not be re-armed; backing off', xid)
+            except Exception as ex:
+                logger.warning('DHKE query for exchange %s could not be re-armed; backing off: %s', xid, type(ex).__name__)
                 # Nothing persisted by the failed build; fresh records, pinned with no yield in between.
                 for keys, record in self._fresh(entries, lambda record: record.sk_cipher):
                     record.query_sent_at, record.attempts = now(), record.attempts + 1
@@ -346,7 +346,7 @@ class DhkeDoer(doing.DoDoer):
                     if self.vault.hby.db.exns.get(keys=(said,)) is None:
                         logger.info('Escrowed Grant %s is still waiting for registry proof', said)
                 self.pending_heads[said] = (heads, 0, None)
-            except Exception:
-                logger.exception('Escrowed Grant %s could not be retried', said)
+            except Exception as ex:
+                logger.warning('Escrowed Grant %s could not be retried: %s', said, type(ex).__name__)
                 failures = prior[1] + 1 if prior is not None else 1
                 self.pending_heads[said] = (heads, failures, now() + self.wait(failures - 1))
