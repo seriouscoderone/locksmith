@@ -196,7 +196,10 @@ def test_deliver_sends_one_stream_through_the_route(ipex_vaults, monkeypatch):
     from locksmith.core import ipexing
     network = Network(monkeypatch)
     pair = issued_pair(ipex_vaults, network, 'deliver')
-    stream = bytes(pair.issuer.replay(gvrsn=kering.Vrsn_2_0))
+    # A Grant the receiver has not seen: built and retained by the sender only.
+    grant, atc = ipexing.grant(pair.sender.vault, pair.issuer, pair.said, pair.holder.pre)
+    stream = bytes(ipexing.prepare(pair.sender.vault, pair.issuer, grant, atc))
+    assert not pair.receiver.vault.exc.complete(grant.said)
 
     class Sender(_doing.DoDoer):
         def __init__(self):
@@ -213,6 +216,8 @@ def test_deliver_sends_one_stream_through_the_route(ipex_vaults, monkeypatch):
     _doing.Doist(doers=[sender], tock=0.03125, limit=2.0).do()
     assert sender.done
     assert network.sent == [(pair.holder.pre, stream)]
+    # The Network feeds the delivered stream to the receiver vault that owns the recipient.
+    assert pair.receiver.vault.exc.complete(grant.said)
 
 
 def test_deliver_closes_entered_children_when_enter_fails(ipex_vaults, monkeypatch):

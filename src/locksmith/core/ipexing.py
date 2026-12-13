@@ -957,7 +957,8 @@ def deliver(doer, vault, hab, recipient, stream, *, reply=True, timeout=30.0):
 
     Raises:
         MissingRouteError: no authorized route to the recipient.
-        kering.ConfigurationError: no transport could submit the message.
+        kering.ConfigurationError: no transport could submit the message, or ``reply`` is
+            True and the sender cannot receive replies.
         TimeoutError: the transport did not finish before the deadline.
         OSError: the transport failed or returned a retryable status (no response, 408, 429, 5xx).
         kering.ValidationError: the endpoint rejected the message with a non-retryable status.
