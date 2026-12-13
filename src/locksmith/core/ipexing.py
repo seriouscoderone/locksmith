@@ -949,6 +949,57 @@ def admit(vault, hab, grant_said, message='', *, send=False):
     return _finish_receipt(vault, hab.pre, grant_said, receipt, restore=True)
 
 
+def deliver(doer, vault, hab, recipient, stream, *, reply=True, timeout=30.0):
+    """Send one CESR stream to a recipient over its authorized HTTP route.
+
+    A generator for a running doer: yields the doer's tock while the transport works.
+    Each message is wrapped in its own signed /fwd envelope on the mailbox route.
+    """
+    role, endpoints = _require_route(vault, hab, recipient, reply=reply)
+    poster = forwarding.StreamPoster(hby=vault.hby, hab=hab, recp=recipient, topic='credential')
+    stream = bytearray(stream)
+    if role == kering.Roles.mailbox:
+        # The mailbox requires a signed /fwd envelope for each message.
+        frames = bytearray(stream)
+        parser = parsing.Parser(version=kering.Vrsn_2_0)
+        # The operator needs the signer's key history to verify the envelopes.
+        forwarded = hab.replay(gvrsn=kering.Vrsn_2_0)
+        offset = 0
+        while frames:
+            serder = parser.parseOneBare(ims=frames, processive=False).serder
+            end = len(stream) - len(frames)
+            envelope, atc = poster.createForward(hab, endpoints, serder,
+                                                 stream[offset + serder.size:end], poster.topic)
+            forwarded.extend(envelope.raw)
+            forwarded.extend(atc)
+            offset = end
+        mailbox = random.choice(list(endpoints))
+        endpoints = {mailbox: endpoints[mailbox]}
+        stream = forwarded
+    doers = poster.sendDirect(hab, endpoints, msg=stream)
+    if not doers:
+        raise kering.ConfigurationError('No transport could submit this IPEX message')
+    # Own recurrence here so child transport failures reach the caller's retry boundary
+    # rather than escaping through the vault scheduler.
+    delivery = doing.DoDoer(doers=doers, tymth=doer.tymth)
+    delivery.enter()
+    try:
+        deadline = doer.tyme + timeout
+        while not delivery.recur(tyme=doer.tyme):
+            if doer.tyme >= deadline:
+                raise TimeoutError('IPEX transport did not finish before its deadline')
+            yield doer.tock
+    finally:
+        delivery.exit()
+    for messenger in poster.messagers:
+        if isinstance(messenger, agenting.HTTPStreamMessenger):
+            if messenger.rep is None or not 200 <= messenger.rep.status < 300:
+                status = messenger.rep.status if messenger.rep is not None else 'no response'
+                if status == 'no response' or status in (408, 429) or status >= 500:
+                    raise OSError(f'IPEX transport request failed ({status})')
+                raise kering.ValidationError(f'IPEX transport request failed ({status})')
+
+
 class IpexOutboxDoer(doing.DoDoer):
     """Resume saved decisions and submit one pending message at a time."""
 
@@ -1138,7 +1189,6 @@ class SendIpexDoer(credentialing.CredentialUpdateDoer):
     def sendDo(self, tymth=None, tock=0.0, **kwa):
         self.wind(tymth)
         yield self.tock
-        delivery = None
         receiptor = None
         record = None
         consent = None
@@ -1196,11 +1246,9 @@ class SendIpexDoer(credentialing.CredentialUpdateDoer):
                 raise kering.ValidationError(error)
             # Receipts may take several scheduler turns. Endpoint authority can
             # change during that wait; StreamPoster must never fall back to witnesses.
-            role, endpoints = _require_route(self.vault, self.hab, self.serder.sad['ri'],
-                                             reply=self.serder.route not in ('/ipex/admit', '/ipex/spurn'))
+            _require_route(self.vault, self.hab, self.serder.sad['ri'],
+                           reply=self.serder.route not in ('/ipex/admit', '/ipex/spurn'))
             self.vault.signals.emit_doer_event('Ipex', 'sending', {'said': self.said})
-            poster = forwarding.StreamPoster(hby=self.vault.hby, hab=self.hab,
-                                             recp=self.serder.sad['ri'], topic='credential')
             prefixes = []
             if self.serder.route == '/ipex/grant':
                 for nest in exchanging.loadParsedNestedSubstreams(self.vault.hby, self.serder.said):
@@ -1218,43 +1266,9 @@ class SendIpexDoer(credentialing.CredentialUpdateDoer):
                     continue  # Its complete introduction was already sent above.
                 stream.extend(self.hab.replay(pre=pre, gvrsn=kering.Vrsn_2_0))
             stream.extend(exchanging.serializeMessage(self.vault.hby, self.said))
-            if role == kering.Roles.mailbox:
-                # The mailbox requires a signed /fwd envelope for each message.
-                frames = bytearray(stream)
-                parser = parsing.Parser(version=kering.Vrsn_2_0)
-                # The operator needs the signer's key history to verify the envelopes.
-                forwarded = self.hab.replay(gvrsn=kering.Vrsn_2_0)
-                offset = 0
-                while frames:
-                    serder = parser.parseOneBare(ims=frames, processive=False).serder
-                    end = len(stream) - len(frames)
-                    envelope, atc = poster.createForward(self.hab, endpoints, serder,
-                                                         stream[offset + serder.size:end], poster.topic)
-                    forwarded.extend(envelope.raw)
-                    forwarded.extend(atc)
-                    offset = end
-                mailbox = random.choice(list(endpoints))
-                endpoints = {mailbox: endpoints[mailbox]}
-                stream = forwarded
-            doers = poster.sendDirect(self.hab, endpoints, msg=stream)
-            if not doers:
-                raise kering.ConfigurationError('No transport could submit this IPEX message')
-            # Own recurrence here so child transport failures reach this retry
-            # boundary rather than escaping through the vault scheduler.
-            delivery = doing.DoDoer(doers=doers, tymth=self.tymth)
-            delivery.enter()
-            deadline = self.tyme + self.Timeout
-            while not delivery.recur(tyme=self.tyme):
-                if self.tyme >= deadline:
-                    raise TimeoutError('IPEX transport did not finish before its deadline')
-                yield self.tock
-            for messenger in poster.messagers:
-                if isinstance(messenger, agenting.HTTPStreamMessenger):
-                    if messenger.rep is None or not 200 <= messenger.rep.status < 300:
-                        status = messenger.rep.status if messenger.rep is not None else 'no response'
-                        if status == 'no response' or status in (408, 429) or status >= 500:
-                            raise OSError(f'IPEX transport request failed ({status})')
-                        raise kering.ValidationError(f'IPEX transport request failed ({status})')
+            yield from deliver(self, self.vault, self.hab, self.serder.sad['ri'], stream,
+                               reply=self.serder.route not in ('/ipex/admit', '/ipex/spurn'),
+                               timeout=self.Timeout)
             record.status = 'submitted'
             self.vault.db.outbox.pin((self.said,), record)
             self.vault.signals.emit_doer_event('Ipex', 'transport_submitted', {'said': self.said})
@@ -1279,8 +1293,6 @@ class SendIpexDoer(credentialing.CredentialUpdateDoer):
         finally:
             if receiptor is not None:
                 self.remove([receiptor])
-            if delivery is not None:
-                delivery.exit()
             if claimed and record.status == 'sending' and self.vault.db.opened:
                 record.status = 'pending' if record.attempts <= len(self.RetryDelays) else 'failed'
                 self.vault.db.outbox.pin((self.said,), record)

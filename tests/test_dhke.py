@@ -189,3 +189,23 @@ def test_hook_errors_are_logged_not_raised(ipex_vaults, monkeypatch, caplog):
         _query_to_holder(pair, grant)
     assert 'DHKE reply could not be prepared' in caplog.text
     assert (auxiliary.exchange_id(grant), '/ipex/dhke') in pair.receiver.vault.auxiliary.requests
+
+
+def test_deliver_sends_one_stream_through_the_route(ipex_vaults, monkeypatch):
+    from hio.base import doing as _doing
+    from locksmith.core import ipexing
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'deliver')
+    stream = bytes(pair.issuer.replay(gvrsn=kering.Vrsn_2_0))
+
+    class Sender(_doing.DoDoer):
+        def __init__(self):
+            super().__init__(doers=[_doing.doify(self.go)])
+
+        def go(self, tymth=None, tock=0.0, **kwa):
+            self.wind(tymth)
+            yield self.tock
+            yield from ipexing.deliver(self, pair.sender.vault, pair.issuer, pair.holder.pre, stream)
+
+    _doing.Doist(doers=[Sender()], tock=0.03125, limit=2.0).do()
+    assert network.sent == [(pair.holder.pre, stream)]
