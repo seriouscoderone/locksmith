@@ -4,8 +4,11 @@ import logging
 import pysodium
 from keri import kering
 from keri.acdc import auxing
+from keri.app.habbing import GroupHab
 from keri.core import Blinder, BlindState, BoundState, Encrypter, Number, Salter
 from keri.core.signing import CiXAllQB64Dex, Matter, MtrDex
+from keri.help import helping
+from keri.peer import exchanging
 
 from locksmith.db.basing import DhkeRound
 
@@ -91,9 +94,114 @@ def nest_proofs(nest):
             for proof in groups]
 
 
+def issuer_query(vault, hab, grant):
+    """Return the issuer's signed DHKE query for a Grant, creating its rounds on first use.
+
+    Rebuilding from the stored dt, public keys and kind gives byte-identical output, so a
+    resend after a restart re-arms keripy's in-memory round and the holder sees a repeat.
+    """
+    xid = exchange_id(grant)
+    nests = exchanging.loadParsedNestedSubstreams(vault.hby, grant.said)
+    regks = dhke_registries(grant, nests)
+    if not regks:
+        raise kering.ValidationError('Grant has no direct-issuance registry')
+    stored = {regk: vault.db.dhke.get((regk, xid, ISSUER)) for regk in regks}
+    fresh = all(record is None for record in stored.values())
+    if fresh:
+        dt = helping.nowIso8601()
+        for regk in regks:
+            pk, sk = pysodium.crypto_box_keypair()
+            stored[regk] = DhkeRound(role=ISSUER, grant=grant.said, peer=grant.sad['ri'], dt=dt,
+                                     kind=kering.Kinds.json, pk=Encrypter(raw=pk).qb64,
+                                     sk_cipher=seal_key(vault, sk))
+    elif any(record is None for record in stored.values()):
+        raise kering.ValidationError('Stored DHKE rounds do not match the Grant registries')
+    first = stored[regks[0]]
+    serder, atc = auxing.dhkeQuery(hab, grant, {regk: stored[regk].pk for regk in regks},
+                                   dt=first.dt, kind=first.kind)
+    if fresh:
+        # Store the rounds only once keripy has accepted the query, so a refused build
+        # leaves no private key behind.
+        for regk in regks:
+            vault.db.dhke.put((regk, xid, ISSUER), stored[regk])
+    return bytes(serder.raw) + bytes(atc)
+
+
 class LocksmithAuxiliaryHandler(auxing.AuxiliaryHandler):
-    """keripy's in-memory auxiliary handler, bound to one Locksmith vault."""
+    """keripy's in-memory auxiliary handler, plus durable DHKE state for one vault.
+
+    keripy keeps queries and replies only in memory and clears them on Admit, so the
+    salt is derived and stored inside the hooks rather than from cues.
+    """
 
     def __init__(self, hby, vault=None):
         super().__init__(hby)
         self.vault = vault
+
+    def processQuery(self, *, serder, route, **kwa):
+        registries = super().processQuery(serder=serder, route=route, **kwa)
+        if route == auxing.DHKE_ROUTE and self.vault is not None:
+            try:
+                self._answer(serder, registries)
+            except Exception:
+                # Parser.parse() swallows hook errors silently; keep a record.
+                logger.exception('DHKE reply could not be prepared')
+        return registries
+
+    def processReply(self, *, serder, route, **kwa):
+        registries = super().processReply(serder=serder, route=route, **kwa)
+        if route == auxing.DHKE_ROUTE and self.vault is not None:
+            try:
+                self._establish(serder.ked['a']['x'], registries)
+            except Exception:
+                logger.exception('DHKE reply could not be stored')
+        return registries
+
+    def _answer(self, query, issuer_keys):
+        xid = query.ked['q']['x']
+        grant = self._grantForXid(xid)
+        hab = self.hby.habByPre(grant.sad['ri'])
+        if hab is None or isinstance(hab, GroupHab):
+            return  # Group holders take the no-DHKE path.
+        for issuer_pk in issuer_keys.values():
+            code = Matter(qb64=issuer_pk).code
+            if code != MtrDex.X25519:
+                # keripy also accepts Ed25519 DH keys, but defines no salt derivation for them.
+                logger.warning('Unsupported DHKE key type %s from %s', code, grant.pre)
+                return
+        db = self.vault.db
+        existing = {regk: db.dhke.get((regk, xid, ISSUEE)) for regk in issuer_keys}
+        if any(existing.values()):
+            # A resend: the issuer has not seen our reply. Send the same one again, without backoff.
+            for regk, record in existing.items():
+                if record is not None:
+                    record.reply_sent, record.attempts, record.query_sent_at = False, 0, 0.0
+                    db.dhke.pin((regk, xid, ISSUEE), record)
+            return
+        keys, salts = {}, {}
+        for regk, issuer_pk in issuer_keys.items():
+            pk, sk = pysodium.crypto_box_keypair()
+            keys[regk] = Encrypter(raw=pk)
+            salts[regk] = derive_salt(issuer_pk, sk)
+        reply, atc = auxing.dhkeReply(hab, grant, query, keys, kind=query.kind)
+        stream = (bytes(reply.raw) + bytes(atc)).decode()
+        now = helping.nowIso8601()
+        for regk in issuer_keys:
+            db.dhke.pin((regk, xid, ISSUEE), DhkeRound(
+                role=ISSUEE, grant=grant.said, peer=grant.pre, kind=query.kind,
+                pk=keys[regk].qb64, salt=seal_salt(self.vault, salts[regk]),
+                reply=stream, established_at=now))
+        self.vault.signals.emit_doer_event('Dhke', 'established', {'grant': grant.said, 'role': ISSUEE})
+
+    def _establish(self, xid, holder_keys):
+        db, now, changed = self.vault.db, helping.nowIso8601(), False
+        for regk, holder_pk in holder_keys.items():
+            record = db.dhke.get((regk, xid, ISSUER))
+            if record is None or not record.sk_cipher:
+                continue  # Not a round this wallet opened, or already closed.
+            salt = derive_salt(holder_pk, open_key(self.vault, record.sk_cipher))
+            record.salt, record.sk_cipher, record.established_at = seal_salt(self.vault, salt), '', now
+            db.dhke.pin((regk, xid, ISSUER), record)
+            changed = True
+        if changed:
+            self.vault.signals.emit_doer_event('Dhke', 'established', {'xid': xid, 'role': ISSUER})

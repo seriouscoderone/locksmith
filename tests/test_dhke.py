@@ -1,4 +1,6 @@
 """Locksmith /ipex/dhke: store, key agreement, hooks, doer and end-to-end revocation."""
+import logging
+
 import pysodium
 import pytest
 from keri import kering
@@ -7,7 +9,8 @@ from keri.core import Blinder, Salter
 
 from locksmith.core import auxiliary
 from locksmith.db.basing import DhkeRound, LocksmithBaser
-from test_keri_v2_compat import ipex_vaults as ipex_vaults
+from dhke_harness import Network, issued_pair, prepared_grant
+from test_keri_v2_compat import _deliver_ipex, ipex_vaults as ipex_vaults
 
 
 def test_kdf_matches_keripy_reference_vector():
@@ -70,3 +73,119 @@ def test_issuer_salt_uses_newest_established_round():
             assert auxiliary.issuer_salt(vault, 'Enone') is None
         finally:
             db.close()
+
+
+def _query_to_holder(pair, grant):
+    stream = auxiliary.issuer_query(pair.sender.vault, pair.issuer, grant)
+    _deliver_ipex(pair.receiver.vault, stream)
+    return stream
+
+
+def _holder_round(pair, grant):
+    return pair.receiver.vault.db.dhke.get((pair.regk, auxiliary.exchange_id(grant), auxiliary.ISSUEE))
+
+
+def _issuer_round(pair, grant):
+    return pair.sender.vault.db.dhke.get((pair.regk, auxiliary.exchange_id(grant), auxiliary.ISSUER))
+
+
+def test_holder_hook_derives_salt_and_saves_reply(ipex_vaults, monkeypatch):
+    pair = issued_pair(ipex_vaults, Network(monkeypatch), 'hook-holder')
+    grant = prepared_grant(pair)
+    events = []
+    pair.receiver.vault.signals.doer_event.connect(lambda n, e, d: events.append((n, e, d)))
+    _query_to_holder(pair, grant)
+    held = _holder_round(pair, grant)
+    issuer = _issuer_round(pair, grant)
+    assert held.salt and held.reply and not held.reply_sent and held.peer == pair.issuer.pre
+    expected = auxiliary.derive_salt(held.pk, auxiliary.open_key(pair.sender.vault, issuer.sk_cipher))
+    assert auxiliary.open_salt(pair.receiver.vault, held.salt).qb64 == expected.qb64
+    assert ('Dhke', 'established', {'grant': grant.said, 'role': 'issuee'}) in events
+
+
+def test_issuer_hook_establishes_salt_and_deletes_private_key(ipex_vaults, monkeypatch):
+    pair = issued_pair(ipex_vaults, Network(monkeypatch), 'hook-issuer')
+    grant = prepared_grant(pair)
+    _query_to_holder(pair, grant)
+    _deliver_ipex(pair.sender.vault, _holder_round(pair, grant).reply.encode())
+    issuer, held = _issuer_round(pair, grant), _holder_round(pair, grant)
+    assert issuer.salt and not issuer.sk_cipher and issuer.established_at
+    assert (auxiliary.open_salt(pair.sender.vault, issuer.salt).qb64
+            == auxiliary.open_salt(pair.receiver.vault, held.salt).qb64)
+
+
+def test_repeated_query_resends_saved_reply_without_new_keys(ipex_vaults, monkeypatch):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'hook-repeat')
+    grant = prepared_grant(pair)
+    stream = _query_to_holder(pair, grant)
+    first = _holder_round(pair, grant)
+    first.reply_sent, first.attempts, first.query_sent_at = True, 2, 1_000_000.0
+    pair.receiver.vault.db.dhke.pin((pair.regk, auxiliary.exchange_id(grant), auxiliary.ISSUEE), first)
+    pair.receiver.close_vault()
+    pair.receiver = network.add(ipex_vaults('hook-repeat-holder'))
+    _deliver_ipex(pair.receiver.vault, stream)
+    again = _holder_round(pair, grant)
+    assert (again.pk, again.salt, again.reply) == (first.pk, first.salt, first.reply)
+    assert not again.reply_sent and again.attempts == 0 and again.query_sent_at == 0.0
+
+
+def test_group_holder_gets_no_round(ipex_vaults, monkeypatch):
+    pair = issued_pair(ipex_vaults, Network(monkeypatch), 'hook-group')
+    grant = prepared_grant(pair)
+    from keri.app.habbing import GroupHab
+    replies = []
+    monkeypatch.setattr(auxiliary.auxing, 'dhkeReply', lambda *args, **kwa: replies.append(args))
+    monkeypatch.setattr(pair.receiver.hby, 'habByPre',
+                        lambda pre: GroupHab.__new__(GroupHab) if pre == pair.holder.pre else None)
+    _query_to_holder(pair, grant)
+    assert replies == []                      # the group check returned before any reply was built
+    assert _holder_round(pair, grant) is None
+
+
+def test_ed25519_dh_keys_get_no_round(ipex_vaults, monkeypatch, caplog):
+    from keri.acdc import auxing
+    from keri.core import Signer
+    pair = issued_pair(ipex_vaults, Network(monkeypatch), 'hook-ed25519')
+    grant = prepared_grant(pair)
+    # keripy's builder accepts Ed25519 ('D') DH keys (auxing._publicKeys); Locksmith has no KDF for them.
+    query, atc = auxing.dhkeQuery(pair.issuer, grant, {pair.regk: Signer().verfer.qb64})
+    with caplog.at_level(logging.WARNING, logger='locksmith.core.auxiliary'):
+        _deliver_ipex(pair.receiver.vault, bytes(query.raw) + bytes(atc))
+    assert _holder_round(pair, grant) is None
+    assert f'Unsupported DHKE key type D from {pair.issuer.pre}' in caplog.text
+
+
+def test_rebuilt_query_is_byte_identical(ipex_vaults, monkeypatch):
+    pair = issued_pair(ipex_vaults, Network(monkeypatch), 'hook-rebuild')
+    grant = prepared_grant(pair)
+    first = auxiliary.issuer_query(pair.sender.vault, pair.issuer, grant)
+    assert auxiliary.issuer_query(pair.sender.vault, pair.issuer, grant) == first
+    pair.sender.vault.auxiliary.clear(grant)
+    assert auxiliary.issuer_query(pair.sender.vault, pair.issuer, grant) == first
+    assert (auxiliary.exchange_id(grant), '/ipex/dhke') in pair.sender.vault.auxiliary.requests
+
+
+def test_failed_query_build_persists_nothing(ipex_vaults, monkeypatch):
+    pair = issued_pair(ipex_vaults, Network(monkeypatch), 'hook-refused')
+    grant = prepared_grant(pair)
+
+    def refuse(*args, **kwa):
+        raise kering.ValidationError('auxiliary messages require a live Grant')
+    monkeypatch.setattr(auxiliary.auxing, 'dhkeQuery', refuse)
+    with pytest.raises(kering.ValidationError):
+        auxiliary.issuer_query(pair.sender.vault, pair.issuer, grant)
+    assert _issuer_round(pair, grant) is None
+
+
+def test_hook_errors_are_logged_not_raised(ipex_vaults, monkeypatch, caplog):
+    pair = issued_pair(ipex_vaults, Network(monkeypatch), 'hook-error')
+    grant = prepared_grant(pair)
+
+    def broken(*args, **kwa):
+        raise OSError('disk full')
+    monkeypatch.setattr(pair.receiver.vault.db.dhke, 'pin', broken)
+    with caplog.at_level(logging.ERROR, logger='locksmith.core.auxiliary'):
+        _query_to_holder(pair, grant)
+    assert 'DHKE reply could not be prepared' in caplog.text
+    assert (auxiliary.exchange_id(grant), '/ipex/dhke') in pair.receiver.vault.auxiliary.requests
