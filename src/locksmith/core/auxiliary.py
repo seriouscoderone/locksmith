@@ -141,13 +141,18 @@ def issuer_choice(vault, regk):
     has been admitted, only the newest established round of an admitted Grant counts. Before
     any Admit, the newest established round counts. Only Grants with a round are known here:
     a Grant sent by file has no round and cannot block the fallback.
+
+    "Newest" is Grant order: the round's ``dt``, stamped when the Grant's query is first
+    built. ``issuer_dhke_state`` uses the same order, so a late reply to an older Grant
+    cannot take the salt from a newer one. ``established_at`` only breaks ties.
     """
     issued = [record for _, record in rounds(vault, regk, ISSUER)]
     established = [record for record in issued if record.salt]
     accepted = {record.grant for record in issued if admitted(vault, record.grant)}
     if accepted:
         established = [record for record in established if record.grant in accepted]
-    return max(established, key=lambda record: record.established_at, default=None), issued
+    chosen = max(established, key=lambda record: (record.dt, record.established_at), default=None)
+    return chosen, issued
 
 
 def issuer_salt(vault, regk):

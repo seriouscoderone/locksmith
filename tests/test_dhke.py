@@ -1589,3 +1589,25 @@ def test_failing_dhke_cleanup_does_not_block_deletion(ipex_vaults, monkeypatch, 
     assert pair.receiver.vault.db.accepted.get((pair.said,)) is None
     assert f'DHKE rounds of {pair.said} could not be forgotten: ConversionError' in caplog.text
     assert_no_secret([secret], caplog.text)
+
+
+def test_late_reply_to_an_older_grant_does_not_take_the_salt(monkeypatch):
+    with habbing.openHby(name='dhke-late', temp=True, version=kering.Vrsn_2_0) as hby:
+        db = LocksmithBaser(name='dhke-late', temp=True)
+        try:
+            vault = SimpleNamespace(db=db, hby=hby)
+            monkeypatch.setattr(auxiliary, 'admitted', lambda vault, said: False)   # before any Admit
+            older, newer = Salter(), Salter()
+            # The newer Grant's round was answered first; the older Grant's reply arrived later.
+            db.dhke.put(('Ereg', 'Eolder', 'issuer'), DhkeRound(
+                role='issuer', grant='Eolder', peer='Eh', dt='2026-12-12T10:00:00.000000+00:00',
+                salt=older.qb64, established_at='2026-12-12T12:00:00.000000+00:00'))
+            db.dhke.put(('Ereg', 'Enewer', 'issuer'), DhkeRound(
+                role='issuer', grant='Enewer', peer='Eh', dt='2026-12-12T11:00:00.000000+00:00',
+                salt=newer.qb64, established_at='2026-12-12T11:30:00.000000+00:00'))
+            chosen, _ = auxiliary.issuer_choice(vault, 'Ereg')
+            assert chosen.grant == 'Enewer'
+            assert auxiliary.issuer_salt(vault, 'Ereg').qb64 == newer.qb64
+            assert auxiliary.issuer_dhke_state(vault, 'Ereg') == 'complete'
+        finally:
+            db.close()
