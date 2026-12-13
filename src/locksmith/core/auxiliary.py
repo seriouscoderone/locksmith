@@ -320,6 +320,12 @@ class LocksmithAuxiliaryHandler(auxing.AuxiliaryHandler):
 
     keripy keeps queries and replies only in memory and clears them on Admit, so the
     salt is derived and stored inside the hooks rather than from cues.
+
+    The hooks that answer a query (_answer) and store a salt (_establish) run only
+    after keripy's processQuery and processReply vetting returns. Locksmith does not
+    repeat those checks: rejecting a late query (no live Grant), a foreign signer
+    (wrong IPEX role) or a registry map outside the Grant relies on keripy raising
+    there. _rearm runs before vetting, but it only rebuilds this vault's own query.
     """
 
     def __init__(self, hby, vault=None):

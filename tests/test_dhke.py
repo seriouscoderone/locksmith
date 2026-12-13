@@ -1127,12 +1127,12 @@ def test_no_secret_reaches_the_logs(ipex_vaults, monkeypatch, caplog):
     from locksmith.core import dhke as _dhke, signals
     network = Network(monkeypatch)
     pair = issued_pair(ipex_vaults, network, 'logs')
-    secrets, payloads = [], []
+    keys, payloads = [], []
     real_keypair = auxiliary.pysodium.crypto_box_keypair
 
     def capture_keypair():
         pk, sk = real_keypair()
-        secrets.append(Matter(raw=sk, code=MtrDex.X25519_Private).qb64)   # issuer and holder keys
+        keys.append(Matter(raw=sk, code=MtrDex.X25519_Private).qb64)   # issuer and holder keys
         return pk, sk
     monkeypatch.setattr(auxiliary.pysodium, 'crypto_box_keypair', capture_keypair)
     real_emit = signals.DoerSignalBridge.emit_doer_event
@@ -1141,15 +1141,21 @@ def test_no_secret_reaches_the_logs(ipex_vaults, monkeypatch, caplog):
         payloads.append(repr((doer_name, event_type, data)))
         return real_emit(self, doer_name, event_type, data)
     monkeypatch.setattr(signals.DoerSignalBridge, 'emit_doer_event', record_emit)
-    # keri and Locksmith core modules log through hio ogler loggers: propagate=False and level
-    # CRITICAL. pytest attaches caplog's handler only to the non-propagating loggers that exist
-    # when the test starts, so attach it to each one here too and lower every level to DEBUG
-    # (the level is what makes DEBUG records reach the handler at all). The DHKE modules use
-    # std logging; they are named here so the capture provably covers them.
-    dhke_loggers = {logging.getLogger(module.__name__) for module in (auxiliary, _dhke)}
-    loggers = [logger for name, logger in list(logging.root.manager.loggerDict.items())
-               if isinstance(logger, logging.Logger) and name.startswith(('keri', 'locksmith'))]
-    assert dhke_loggers <= set(loggers)
+    # keripy calls hio's ogler.getLogger() with no name, so every keripy logger (parsing,
+    # exchanging, routing, eventing, ...) is the one hio logger 'hio.help.ogling'; so is
+    # locksmith.core.indirecting's. Named Locksmith modules get 'locksmith.*' ogler loggers.
+    # Ogler loggers have propagate=False and level CRITICAL. Lower each one to DEBUG (the
+    # level is what lets DEBUG records reach a handler at all) and attach caplog's handler
+    # (pytest only attaches it to non-propagating loggers that exist when the test starts).
+    # Do not call ogler.getLogger() here: it strips handlers. The DHKE modules use std
+    # logging; they and the shared ogler logger are named so the capture provably covers them.
+    def matching():
+        return {logger for name, logger in list(logging.root.manager.loggerDict.items())
+                if isinstance(logger, logging.Logger) and name.startswith(('keri', 'locksmith', 'hio'))}
+    required = {logging.getLogger(module.__name__) for module in (auxiliary, _dhke)}
+    required.add(logging.getLogger('hio.help.ogling'))
+    loggers = matching()
+    assert required <= loggers
     saved = [(logger, logger.level) for logger in loggers]
     for logger in loggers:
         logger.addHandler(caplog.handler)
@@ -1159,17 +1165,27 @@ def test_no_secret_reaches_the_logs(ipex_vaults, monkeypatch, caplog):
         _accept(pair, grant, network)
         _revoke_and_sync(pair)
         assert _cred.credential(pair.receiver.vault, pair.said)['status']['et'] == 'revoked'
+        # Nothing created or reset a logger mid-run (a lazy ogler.getLogger() call would put
+        # a logger back to CRITICAL and strip caplog's handler): the capture held throughout.
+        assert matching() == loggers
+        assert all(logger.level == logging.DEBUG and caplog.handler in logger.handlers for logger in loggers)
     finally:
         for logger, level in saved:
             logger.removeHandler(caplog.handler)
             logger.setLevel(level)
     held, issued = _holder_round(pair, grant), _issuer_round(pair, grant)
-    assert held.derived                                     # the derived-blinder check is not vacuous
-    secrets += [auxiliary.open_salt(pair.receiver.vault, held.salt).qb64,
-                auxiliary.open_salt(pair.sender.vault, issued.salt).qb64,
-                *(auxiliary.open_blinder(pair.receiver.vault, value).qb64
-                  for value in held.derived.values() if value)]
-    assert 'Emitting doer_event: Dhke' in caplog.text       # positive control: the capture works
+    assert any(held.derived.values())                       # the derived-blinder check is not vacuous
+    assert len(keys) == 2                                   # one issuer and one holder X25519 key
+    secrets = [*keys,
+               auxiliary.open_salt(pair.receiver.vault, held.salt).qb64,
+               auxiliary.open_salt(pair.sender.vault, issued.salt).qb64,
+               *(auxiliary.open_blinder(pair.receiver.vault, value).qb64
+                 for value in held.derived.values() if value)]
+    assert 'Emitting doer_event: Dhke' in caplog.text       # positive control: Locksmith capture works
+    # Positive control: keripy DEBUG text (eventing.py:3723 at the pin) reached the capture
+    # through the shared ogler logger. keripy's exchange DEBUG lines are on failure paths only.
+    assert any(record.name == 'hio.help.ogling' and record.levelno == logging.DEBUG
+               and record.getMessage().startswith('Event Body=') for record in caplog.records)
     assert len(secrets) >= 5
     for secret in secrets:
         assert secret not in caplog.text
@@ -1214,7 +1230,9 @@ def test_reply_and_admit_in_one_frame(ipex_vaults, monkeypatch):
     admit, atc = _ipexing.admit(pair.receiver.vault, pair.holder, grant.said)
     frame = _holder_round(pair, grant).reply.encode() + bytes(admit.raw) + bytes(atc)
     _deliver_ipex(pair.sender.vault, frame)
-    assert _issuer_round(pair, grant).salt
+    record = _issuer_round(pair, grant)
+    assert record.salt and not record.sk_cipher                # established, and the round is closed
+    assert pair.sender.vault.exc.complete(admit.said)        # the Admit in the same frame was processed
 
 
 def test_foreign_signer_query_is_rejected(ipex_vaults, monkeypatch):
@@ -1248,8 +1266,10 @@ def test_wrong_registry_map_is_rejected(ipex_vaults, monkeypatch):
     grant = prepared_grant(pair)
     xid = auxiliary.exchange_id(grant)
     other = Diger(ser=b'not-this-registry').qb64
-    wrong = {other: Encrypter(raw=pysodium.crypto_box_keypair()[0]).qb64}
-    with pytest.raises(kering.ValidationError, match='DHKE'):
+    # Every issued registry plus one more, so only the "outside the Grant" check can reject it.
+    wrong = {pair.regk: Encrypter(raw=pysodium.crypto_box_keypair()[0]).qb64,
+             other: Encrypter(raw=pysodium.crypto_box_keypair()[0]).qb64}
+    with pytest.raises(kering.ValidationError, match='DHKE includes a registry outside the direct issuance DAG'):
         auxing.dhkeQuery(pair.issuer, grant, wrong)
     # Signed by the real issuer, but built without the builder's registry check. No real round
     # exists in this test, so storing it in the issuer's handler collides with nothing.
