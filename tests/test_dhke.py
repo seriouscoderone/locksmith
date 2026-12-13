@@ -1120,3 +1120,142 @@ def test_variant_b_grant_expires_without_proof(ipex_vaults, monkeypatch):
         _retry_ipex(vault)
         assert grant.said not in vault.auxiliary.grants
         assert vault.hby.db.epse.get(keys=(grant.said,)) is None
+
+
+def test_no_secret_reaches_the_logs(ipex_vaults, monkeypatch, caplog):
+    from keri.core.signing import Matter, MtrDex
+    from locksmith.core import dhke as _dhke, signals
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'logs')
+    secrets, payloads = [], []
+    real_keypair = auxiliary.pysodium.crypto_box_keypair
+
+    def capture_keypair():
+        pk, sk = real_keypair()
+        secrets.append(Matter(raw=sk, code=MtrDex.X25519_Private).qb64)   # issuer and holder keys
+        return pk, sk
+    monkeypatch.setattr(auxiliary.pysodium, 'crypto_box_keypair', capture_keypair)
+    real_emit = signals.DoerSignalBridge.emit_doer_event
+
+    def record_emit(self, doer_name, event_type, data=None):
+        payloads.append(repr((doer_name, event_type, data)))
+        return real_emit(self, doer_name, event_type, data)
+    monkeypatch.setattr(signals.DoerSignalBridge, 'emit_doer_event', record_emit)
+    # keri and Locksmith core modules log through hio ogler loggers: propagate=False and level
+    # CRITICAL. pytest attaches caplog's handler only to the non-propagating loggers that exist
+    # when the test starts, so attach it to each one here too and lower every level to DEBUG
+    # (the level is what makes DEBUG records reach the handler at all). The DHKE modules use
+    # std logging; they are named here so the capture provably covers them.
+    dhke_loggers = {logging.getLogger(module.__name__) for module in (auxiliary, _dhke)}
+    loggers = [logger for name, logger in list(logging.root.manager.loggerDict.items())
+               if isinstance(logger, logging.Logger) and name.startswith(('keri', 'locksmith'))]
+    assert dhke_loggers <= set(loggers)
+    saved = [(logger, logger.level) for logger in loggers]
+    for logger in loggers:
+        logger.addHandler(caplog.handler)
+        logger.setLevel(logging.DEBUG)
+    try:
+        grant = _send_grant(pair, network)
+        _accept(pair, grant, network)
+        _revoke_and_sync(pair)
+        assert _cred.credential(pair.receiver.vault, pair.said)['status']['et'] == 'revoked'
+    finally:
+        for logger, level in saved:
+            logger.removeHandler(caplog.handler)
+            logger.setLevel(level)
+    held, issued = _holder_round(pair, grant), _issuer_round(pair, grant)
+    assert held.derived                                     # the derived-blinder check is not vacuous
+    secrets += [auxiliary.open_salt(pair.receiver.vault, held.salt).qb64,
+                auxiliary.open_salt(pair.sender.vault, issued.salt).qb64,
+                *(auxiliary.open_blinder(pair.receiver.vault, value).qb64
+                  for value in held.derived.values() if value)]
+    assert 'Emitting doer_event: Dhke' in caplog.text       # positive control: the capture works
+    assert len(secrets) >= 5
+    for secret in secrets:
+        assert secret not in caplog.text
+        assert not any(secret in payload for payload in payloads)
+
+
+def test_query_after_admit_is_rejected(ipex_vaults, monkeypatch):
+    from keri.acdc import auxing
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'late')
+    grant = _send_grant(pair, network)
+    stream = auxiliary.issuer_query(pair.sender.vault, pair.issuer, grant)   # byte-identical rebuild
+    assert stream in [msg for pre, msg in network.sent if pre == pair.holder.pre][0]
+    _accept(pair, grant, network)
+    before = list(pair.receiver.vault.db.dhke.getTopItemIter())
+    _deliver_ipex(pair.receiver.vault, stream)
+    assert list(pair.receiver.vault.db.dhke.getTopItemIter()) == before
+    assert (auxiliary.exchange_id(grant), auxing.DHKE_ROUTE) not in pair.receiver.vault.auxiliary.requests
+    with pytest.raises(kering.ValidationError, match='require a live Grant'):
+        auxing.dhkeQuery(pair.issuer, grant, {pair.regk: _issuer_round(pair, grant).pk})
+
+
+def test_reply_without_pending_query_is_ignored(ipex_vaults, monkeypatch):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'orphan')
+    grant = prepared_grant(pair)
+    _query_to_holder(pair, grant)
+    pair.sender.vault.auxiliary.clear(grant)
+    # Remove the stored round as well: with it, processReply would re-arm the query (Task 10).
+    pair.sender.vault.db.dhke.rem(keys=(pair.regk, auxiliary.exchange_id(grant), auxiliary.ISSUER))
+    before = list(pair.sender.vault.db.dhke.getTopItemIter())
+    _deliver_ipex(pair.sender.vault, _holder_round(pair, grant).reply.encode())
+    assert list(pair.sender.vault.db.dhke.getTopItemIter()) == before
+    assert (auxiliary.exchange_id(grant), '/ipex/dhke') not in pair.sender.vault.auxiliary.replies
+
+
+def test_reply_and_admit_in_one_frame(ipex_vaults, monkeypatch):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'oneframe')
+    grant = prepared_grant(pair)
+    _query_to_holder(pair, grant)
+    admit, atc = _ipexing.admit(pair.receiver.vault, pair.holder, grant.said)
+    frame = _holder_round(pair, grant).reply.encode() + bytes(admit.raw) + bytes(atc)
+    _deliver_ipex(pair.sender.vault, frame)
+    assert _issuer_round(pair, grant).salt
+
+
+def test_foreign_signer_query_is_rejected(ipex_vaults, monkeypatch):
+    from keri.acdc import auxing
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'foreign')
+    grant = prepared_grant(pair)
+    xid = auxiliary.exchange_id(grant)
+    # A third vault, so _makeMessage stores the forged query in its own handler, not the issuer's.
+    stranger = network.add(ipex_vaults('foreign-stranger')).hby.makeHab(name='stranger')
+    for vault in (pair.receiver.vault, pair.sender.vault):
+        _deliver_ipex(vault, stranger.replay(gvrsn=kering.Vrsn_2_0))   # so rejection is not a missing KEL
+    forged = {pair.regk: Encrypter(raw=pysodium.crypto_box_keypair()[0]).qb64}
+    query, qatc = auxing._makeMessage(stranger, auxing.DHKE_ROUTE, dict(x=xid, pk=forged),
+                                      kering.Ilks.qry, kind=kering.Kinds.json)
+    _deliver_ipex(pair.receiver.vault, bytes(query.raw) + bytes(qatc))
+    assert _holder_round(pair, grant) is None
+    assert (xid, auxing.DHKE_ROUTE) not in pair.receiver.vault.auxiliary.requests
+    auxiliary.issuer_query(pair.sender.vault, pair.issuer, grant)       # the genuine query is pending
+    reply, ratc = auxing._makeMessage(stranger, auxing.DHKE_ROUTE, dict(x=xid, pk=forged),
+                                      kering.Ilks.rpy, kind=kering.Kinds.json)
+    _deliver_ipex(pair.sender.vault, bytes(reply.raw) + bytes(ratc))
+    record = _issuer_round(pair, grant)
+    assert record.sk_cipher and record.salt == ''
+    assert (xid, auxing.DHKE_ROUTE) not in pair.sender.vault.auxiliary.replies
+
+
+def test_wrong_registry_map_is_rejected(ipex_vaults, monkeypatch):
+    from keri.acdc import auxing
+    pair = issued_pair(ipex_vaults, Network(monkeypatch), 'wrongmap')
+    grant = prepared_grant(pair)
+    xid = auxiliary.exchange_id(grant)
+    other = Diger(ser=b'not-this-registry').qb64
+    wrong = {other: Encrypter(raw=pysodium.crypto_box_keypair()[0]).qb64}
+    with pytest.raises(kering.ValidationError, match='DHKE'):
+        auxing.dhkeQuery(pair.issuer, grant, wrong)
+    # Signed by the real issuer, but built without the builder's registry check. No real round
+    # exists in this test, so storing it in the issuer's handler collides with nothing.
+    query, qatc = auxing._makeMessage(pair.issuer, auxing.DHKE_ROUTE, dict(x=xid, pk=wrong),
+                                      kering.Ilks.qry, kind=kering.Kinds.json)
+    _deliver_ipex(pair.receiver.vault, bytes(query.raw) + bytes(qatc))
+    assert _holder_round(pair, grant) is None
+    assert pair.receiver.vault.db.dhke.get((other, xid, auxiliary.ISSUEE)) is None
+    assert (xid, auxing.DHKE_ROUTE) not in pair.receiver.vault.auxiliary.requests
