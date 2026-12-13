@@ -128,7 +128,6 @@ def issuer_query(vault, hab, grant):
     return bytes(serder.raw) + bytes(atc)
 
 
-
 def issuee_rounds(vault, regk, issuer):
     """This holder's rounds for a registry, answered for queries from that registry's issuer.
 
@@ -139,12 +138,20 @@ def issuee_rounds(vault, regk, issuer):
 
 
 def accepted_registries(vault):
-    """Registries of the credentials this wallet has accepted."""
+    """Registries of the credentials this wallet has accepted.
+
+    Each accepted record is read in its own try block, so one corrupt entry cannot hide
+    the registries of the others.
+    """
     regks = set()
     for keys, accepted in vault.db.accepted.getTopItemIter():
-        for nest in exchanging.loadParsedNestedSubstreams(vault.hby, accepted.grant):
-            if nest.serder.said == keys[0] and nest.serder.regid:
-                regks.add(nest.serder.regid)
+        try:
+            for nest in exchanging.loadParsedNestedSubstreams(vault.hby, accepted.grant):
+                acdc = nest.serder
+                if acdc.proto == kering.Protocols.acdc and acdc.said == keys[0] and acdc.regid:
+                    regks.add(acdc.regid)
+        except Exception:
+            logger.exception('Accepted credential %s could not be read', keys[0])
     return regks
 
 
@@ -169,7 +176,10 @@ def derived_blinders(vault, acdc, updates, attached):
     Only rounds answered for the credential's own issuer count. ``attached`` holds BLIDs
     already disclosed. vetBinds rejects duplicate disclosures, so the result has at most
     one Blinder per BLID and none for an attached BLID. Each round caches a hit as a sealed
-    blinder and a miss as '', so a (round, BLID) pair costs at most one Argon2 run.
+    blinder and a miss as '', so a (round, ACDC, BLID) triple costs at most one Argon2 run.
+
+    The unblinding depends on the ACDC SAID, so the cache key is ``f'{acdc.said}.{blid}'``.
+    A forged or escrowed ACDC with another SAID cannot cache a miss for the genuine one.
     """
     entries = [(keys, record) for keys, record in issuee_rounds(vault, acdc.regid, acdc.israid)
                if record.salt]
@@ -178,22 +188,24 @@ def derived_blinders(vault, acdc, updates, attached):
         blid = update.sad['b']
         if blid in attached or blid in found:
             continue
-        cached = next((record.derived[blid] for _, record in entries if record.derived.get(blid)), None)
+        key = f'{acdc.said}.{blid}'
+        cached = next((record.derived[key] for _, record in entries if record.derived.get(key)), None)
         if cached is not None:
             found[blid] = open_blinder(vault, cached)
             continue
         sn = Number(numh=update.sad['n']).num
         for keys, record in entries:
-            if blid in record.derived:
-                continue  # A known miss for this round's salt.
+            if key in record.derived:
+                continue  # A known miss for this round's salt and this ACDC.
             proof = Blinder.unblind(said=blid, acdc=acdc.said, states=['issued', 'revoked'],
                                     salt=open_salt(vault, record.salt).qb64, sn=sn)
-            record.derived[blid] = seal_blinder(vault, proof) if proof is not None else ''
+            record.derived[key] = seal_blinder(vault, proof) if proof is not None else ''
             vault.db.dhke.pin(keys, record)
             if proof is not None:
                 found[blid] = proof
                 break
     return list(found.values())
+
 
 def issuer_applicable(vault, hab, grant):
     """True when this wallet should run DHKE for an outgoing Grant it delivers over the network."""

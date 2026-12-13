@@ -20,11 +20,14 @@ class DhkeDoer(doing.DoDoer):
     """Keep this vault's DHKE rounds moving until each Grant is answered or expires."""
 
     Tock = 1.0
-    ResendDelays = (30.0, 60.0, 120.0, 300.0)
+    # The tail keeps a holder offline for the whole 24 h KRAM window to a few dozen repeats.
+    ResendDelays = (30.0, 60.0, 120.0, 300.0, 900.0, 3600.0)
 
     def __init__(self, vault, **kwa):
         self.vault = vault
-        self.pending_heads = {}  # escrowed Grant SAID -> registry progress at its last retry
+        # escrowed Grant SAID -> (registry progress at its last retry, failed retries, retry_at or None)
+        self.pending_heads = {}
+        self.in_use = (None, frozenset())  # (accepted-credential fingerprint, their registries)
         super().__init__(doers=[doing.doify(self.dhkeDo)], always=True, **kwa)
 
     @classmethod
@@ -52,18 +55,36 @@ class DhkeDoer(doing.DoDoer):
                 logger.exception('DHKE upkeep failed')
             yield self.Tock
 
+    def cue_decks(self):
+        """Every deck the auxiliary handler can cue into, once each.
+
+        keripy appends to the parsing Kevery's cues: ``vault.kvy.cues`` (``vault.cues``) for
+        mailbox frames, and ``hby.kvy.cues`` for frames parsed by the Habery's own parser or
+        for a handler call without cues. Nothing else drains ``hby.kvy.cues``.
+        """
+        vault = self.vault
+        decks = [vault.cues, getattr(getattr(vault, 'kvy', None), 'cues', None), vault.hby.kvy.cues]
+        unique = []
+        for deck in decks:
+            if deck is not None and all(deck is not seen for seen in unique):
+                unique.append(deck)
+        return unique
+
     def drain_cues(self):
-        """Consume DHKE cues; the handler hooks already persisted the state they announce."""
-        cues = self.vault.cues
-        for _ in range(len(cues)):
-            cue = cues.popleft()
-            if cue.get('kin') == 'auxiliary':
-                continue
-            if cue.get('kin') == 'keystate':
-                # Every DHKE delivery starts with the sender's KEL, so the next resend repairs this.
-                logger.info('DHKE sender key state missing for %s at sn %s', cue.get('aid'), cue.get('sn'))
-                continue
-            cues.append(cue)
+        """Consume DHKE cues; the handler hooks already persisted the state they announce.
+
+        Other cues stay in their deck, in order.
+        """
+        for cues in self.cue_decks():
+            for _ in range(len(cues)):
+                cue = cues.popleft()
+                if cue.get('kin') == 'auxiliary':
+                    continue
+                if cue.get('kin') == 'keystate':
+                    # Every DHKE delivery starts with the sender's KEL, so the next resend repairs this.
+                    logger.info('DHKE sender key state missing for %s at sn %s', cue.get('aid'), cue.get('sn'))
+                    continue
+                cues.append(cue)
 
     def cleanup(self):
         """Close finished issuer rounds and prune unusable holder rounds, one Grant at a time.
@@ -81,8 +102,12 @@ class DhkeDoer(doing.DoDoer):
         for grant_said, entries in issuer.items():
             try:
                 grant = hby.db.exns.get(keys=(grant_said,))
-                if grant is not None and (hby.db.erpy.get(keys=(grant_said,)) is not None
-                                          or ipexing.expiry_error(self.vault, grant)):
+                if grant is None or self._chain_damaged(grant):
+                    # Logged once: a closed round has no sk_cipher, so it is not seen again.
+                    logger.warning('DHKE issuer round for Grant %s has no usable Grant; closing it', grant_said)
+                    self._close(entries)
+                elif (hby.db.erpy.get(keys=(grant_said,)) is not None
+                      or ipexing.expiry_error(self.vault, grant)):
                     self._close(entries)  # Admitted, spurned or expired: the private key is no longer needed.
             except Exception:
                 logger.exception('DHKE issuer round for Grant %s could not be closed', grant_said)
@@ -92,7 +117,7 @@ class DhkeDoer(doing.DoDoer):
                 if not self._holder_grant_closed(grant_said):
                     continue
                 if in_use is None:
-                    in_use = auxiliary.accepted_registries(self.vault)
+                    in_use = self.accepted_registries()
                 for keys, record in entries:
                     if keys[0] not in in_use:
                         db.dhke.rem(keys=keys)  # No credential can use this salt.
@@ -101,6 +126,33 @@ class DhkeDoer(doing.DoDoer):
                         db.dhke.pin(keys, record)
             except Exception:
                 logger.exception('DHKE holder rounds for Grant %s could not be pruned', grant_said)
+
+    def accepted_registries(self):
+        """``auxiliary.accepted_registries``, re-parsed only when the accepted credentials change.
+
+        A holder round kept for an accepted credential stays closed for good, so cleanup asks
+        for these registries on every pass.
+        """
+        fingerprint = tuple((keys, accepted.grant)
+                            for keys, accepted in self.vault.db.accepted.getTopItemIter())
+        if self.in_use[0] != fingerprint:
+            self.in_use = (fingerprint, frozenset(auxiliary.accepted_registries(self.vault)))
+        return self.in_use[1]
+
+    def _chain_damaged(self, grant):
+        """True when a Grant's prior chain loops or names a message this wallet does not have.
+
+        ``ipexing.expiry_error`` returns None for such a chain, so it can never expire.
+        """
+        exns, seen, exn = self.vault.hby.db.exns, set(), grant
+        while exn.sad.get('p', ''):
+            if exn.said in seen:
+                return True
+            seen.add(exn.said)
+            exn = exns.get(keys=(exn.sad['p'],))
+            if exn is None:
+                return True
+        return False
 
     def _holder_grant_closed(self, grant_said):
         """True once a received Grant can no longer use its DHKE reply."""
@@ -121,6 +173,9 @@ class DhkeDoer(doing.DoDoer):
         """Yield delivery generators for issuer resends and unsent holder replies.
 
         Each Grant is prepared in its own try block, so one bad round cannot hold up the others.
+        The snapshot here only groups the rounds. A job is prepared after the previous job's
+        delivery, which spans scheduler turns in which a reply can establish a round or an
+        Admit can carry a reply, so ``_issuer`` and ``_holder`` re-read each round first.
         """
         issuer, holder = {}, {}
         for keys, record in list(self.vault.db.dhke.getTopItemIter()):
@@ -151,8 +206,24 @@ class DhkeDoer(doing.DoDoer):
             record.sk_cipher = ''
             self.vault.db.dhke.pin(keys, record)
 
+    def _fresh(self, entries, usable):
+        """Re-read rounds from the store, keeping those that still need work.
+
+        Callers pin only these records, with no yield in between, so a stale snapshot never
+        writes back a deleted private key, an erased salt or an unsent reply.
+        """
+        fresh = []
+        for keys, _ in entries:
+            record = self.vault.db.dhke.get(keys)
+            if record is not None and usable(record):
+                fresh.append((keys, record))
+        return fresh
+
     def _issuer(self, xid, entries):
         hby, db = self.vault.hby, self.vault.db
+        entries = self._fresh(entries, lambda record: record.sk_cipher)
+        if not entries:
+            return None  # Established or closed since the snapshot.
         grant = hby.db.exns.get(keys=(entries[0][1].grant,))
         if grant is None or hby.db.erpy.get(keys=(grant.said,)) is not None:
             return None  # cleanup() closes answered and expired rounds.
@@ -176,15 +247,22 @@ class DhkeDoer(doing.DoDoer):
         return self._resend(hab, grant, entries)
 
     def _resend(self, hab, grant, entries):
-        stream = bytearray(hab.replay(gvrsn=kering.Vrsn_2_0))
-        stream.extend(auxiliary.issuer_query(self.vault, hab, grant))
+        """Stamp the attempt, build the query and return its delivery generator.
+
+        Stamping first means a build that keeps failing backs off like a failed delivery.
+        """
         for keys, record in entries:
             record.query_sent_at, record.attempts = now(), record.attempts + 1
             self.vault.db.dhke.pin(keys, record)
-        yield from ipexing.deliver(self, self.vault, hab, grant.sad['ri'], stream, reply=True)
+        stream = bytearray(hab.replay(gvrsn=kering.Vrsn_2_0))
+        stream.extend(auxiliary.issuer_query(self.vault, hab, grant))
+        return ipexing.deliver(self, self.vault, hab, grant.sad['ri'], stream, reply=True)
 
     def _holder(self, grant_said, entries):
         hby = self.vault.hby
+        entries = self._fresh(entries, lambda record: record.reply and not record.reply_sent)
+        if not entries:
+            return None  # Sent or gone since the snapshot.
         response = hby.db.erpy.get(keys=(grant_said,))
         if response is not None:
             answer = hby.db.exns.get(keys=(response.qb64,))
@@ -205,13 +283,17 @@ class DhkeDoer(doing.DoDoer):
         return self._send_reply(hab, grant_said, entries)
 
     def _send_reply(self, hab, grant_said, entries):
+        """Stamp the attempt and return the reply's delivery generator."""
         for keys, record in entries:
             record.query_sent_at, record.attempts = now(), record.attempts + 1
             self.vault.db.dhke.pin(keys, record)
         record = entries[0][1]
         stream = bytearray(hab.replay(gvrsn=kering.Vrsn_2_0))
         stream.extend(record.reply.encode())
-        yield from ipexing.deliver(self, self.vault, hab, record.peer, stream, reply=False)
+        return self._deliver_reply(hab, grant_said, record.peer, stream)
+
+    def _deliver_reply(self, hab, grant_said, peer, stream):
+        yield from ipexing.deliver(self, self.vault, hab, peer, stream, reply=False)
         auxiliary.mark_replies_sent(self.vault, grant_said)  # Only once the transport accepted it.
 
     def finish_pending_grants(self):
@@ -219,25 +301,29 @@ class DhkeDoer(doing.DoDoer):
 
         A Grant is retried only when its registries gained an update or a usable issuee salt
         since the last try, so a Grant that cannot complete costs no Argon2 work on every pass.
+        A try that raised is retried with backoff even if nothing changed.
         """
         aux = self.vault.auxiliary
         for said in [said for said in self.pending_heads if said not in aux.grants]:
             del self.pending_heads[said]
         for said, pending in list(aux.grants.items()):
+            prior, heads = self.pending_heads.get(said), None
+            if prior is not None and prior[2] is not None and now() < prior[2]:
+                continue  # A failed try backs off.
             try:
                 grant = pending.grant
                 if grant.sad.get('ri') not in self.vault.hby.prefixes:
                     continue
                 acdcs = [nest['serder'] if isinstance(nest, Mapping) else nest.serder
                          for nest in pending.nests]
-                acdcs = [acdc for acdc in acdcs if acdc.regid]
+                # keripy skips nests that are not ACDCs (auxing.vetAuxiliary).
+                acdcs = [acdc for acdc in acdcs if acdc.proto == kering.Protocols.acdc and acdc.regid]
                 updates = {acdc.said: auxiliary.registry_updates(self.vault, acdc.regid) for acdc in acdcs}
                 heads = tuple((len(updates[acdc.said]),
                                len(auxiliary.issuee_rounds(self.vault, acdc.regid, acdc.israid)))
                               for acdc in acdcs)
-                if self.pending_heads.get(said) == heads:
+                if prior is not None and prior[0] == heads and prior[2] is None:
                     continue  # Nothing new since the last try.
-                self.pending_heads[said] = heads
                 proofs = []
                 for acdc in acdcs:
                     proofs.extend(auxiliary.derived_blinders(self.vault, acdc, updates[acdc.said], set()))
@@ -245,5 +331,8 @@ class DhkeDoer(doing.DoDoer):
                     aux.retryGrant(grant, blinders=proofs)
                     if self.vault.hby.db.exns.get(keys=(said,)) is None:
                         logger.info('Escrowed Grant %s is still waiting for registry proof', said)
+                self.pending_heads[said] = (heads, 0, None)
             except Exception:
                 logger.exception('Escrowed Grant %s could not be retried', said)
+                failures = prior[1] + 1 if prior is not None else 1
+                self.pending_heads[said] = (heads, failures, now() + self.wait(failures - 1))

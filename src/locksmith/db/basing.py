@@ -100,8 +100,11 @@ class DhkeRound:
     sk_cipher: str = ''           # issuer only: private key until the round is established or closed
     salt: str = ''                # shared salt once established
     reply: str = ''               # issuee only: signed reply stream (raw + attachments)
-    reply_sent: bool = False      # issuee only: delivered on its own, or with a submitted Admit
-    derived: dict = field(default_factory=dict)  # issuee only: BLID -> sealed blinder, '' for a known miss
+    # issuee only: the reply was delivered, on its own or with a submitted Admit. Delivered is
+    # not accepted: an issuer that parsed a saved-to-file Admit first refuses the reply (a
+    # known keripy limitation, tracked separately).
+    reply_sent: bool = False
+    derived: dict = field(default_factory=dict)  # issuee only: '{acdc}.{blid}' -> sealed blinder, '' for a miss
     established_at: str = ''
     query_sent_at: float = 0.0    # last transmission, epoch seconds: issuer query or holder reply
     attempts: int = 0             # issuer: query resends; holder: reply transmissions
