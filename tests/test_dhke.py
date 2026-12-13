@@ -8,11 +8,11 @@ from keri import kering
 from keri.app import habbing
 from keri.core import Blinder, Diger, Number, Salter
 
-from locksmith.core import auxiliary
+from locksmith.core import auxiliary, credentialing, ipexing
 from locksmith.core import credentialing as _cred
 from locksmith.db.basing import DhkeRound, LocksmithBaser
 from dhke_harness import Network, issued_pair, prepared_grant
-from test_keri_v2_compat import _deliver_ipex, ipex_vaults as ipex_vaults
+from test_keri_v2_compat import _deliver_ipex, _retry_ipex, ipex_vaults as ipex_vaults
 
 
 def test_kdf_matches_keripy_reference_vector():
@@ -1009,3 +1009,76 @@ def test_deleting_keeps_salts_another_accepted_credential_uses(ipex_vaults, monk
     monkeypatch.setattr(auxiliary, 'accepted_registries', lambda vault: {pair.regk})
     assert _cred.delete_credential(pair.receiver.vault, pair.said, received=True)
     assert auxiliary.issuee_rounds(pair.receiver.vault, pair.regk, pair.issuer.pre)
+
+
+from contextlib import closing as _closing
+from unittest.mock import Mock as _Mock
+
+
+def test_variant_b_grant_from_keripy_issuer_is_accepted(ipex_vaults):
+    from keri.acdc import Regery, acdcmap, blindate, dhkeQuery, grant as ipexGrant, loadHandlers, regcept
+    from keri.core import Blinder, Encrypter
+    holder_app = ipex_vaults('vb-holder')
+    holder = holder_app.hby.makeHab(name='holder')
+    with habbing.openHby(name='vb-issuer', temp=True, version=kering.Vrsn_2_0) as issuer_hby, \
+            _closing(Regery(hby=issuer_hby, name='vb-issuer', temp=True)) as issuer_rgy:
+        issuer = issuer_hby.makeHab(name='issuer')
+        issuer_aux = loadHandlers(issuer_hby, issuer_hby.exc, _Mock(), rgy=issuer_rgy)
+        rip = regcept(israid=issuer.pre)
+        acdc = acdcmap(israid=issuer.pre, iseaid=holder.pre, regid=rip.said,
+                       attribute=dict(d='', role='member'))
+        issuer.interact(data=[dict(i=rip.said, s='0', d=rip.said)])
+        grant, atc = ipexGrant(issuer, holder.pre, 'Issue', origin=acdc)
+        issuer_hby.psr.parse(ims=bytearray(holder.replay(gvrsn=kering.Vrsn_2_0)))
+        _deliver_ipex(holder_app.vault, issuer.replay(gvrsn=kering.Vrsn_2_0))
+        issuer_rgy.store.accept(rip.said, 0, rip)
+        issuer_hby.psr.parseOneBare(ims=bytearray(grant.raw) + atc, framed=False)
+        _deliver_ipex(holder_app.vault, bytes(grant.raw) + bytes(atc))
+        assert grant.said in holder_app.vault.auxiliary.grants          # escrowed, no proof yet
+
+        public, private = pysodium.crypto_box_keypair()
+        query, qatc = dhkeQuery(issuer, grant, {rip.said: Encrypter(raw=public)})
+        _deliver_ipex(holder_app.vault, bytes(query.raw) + bytes(qatc))
+        held = holder_app.vault.db.dhke.get((rip.said, grant.said, auxiliary.ISSUEE))
+        assert held is not None and held.reply
+        issuer_hby.psr.parseOneBare(ims=bytearray(held.reply.encode()), framed=False)
+        reply, _ = issuer_aux.replies[(grant.said, '/ipex/dhke')]
+        salt = auxiliary.derive_salt(reply.ked['a']['pk'][rip.said], private)
+
+        issued = Blinder.blind(salt=salt.qb64, sn=1, acdc=acdc.said, state='issued')
+        bup = blindate(regid=rip.said, prior=rip.said, blid=issued.said, sn=1)
+        issuer.interact(data=[dict(i=rip.said, s='1', d=bup.said)])
+        _deliver_ipex(holder_app.vault, issuer.replay(gvrsn=kering.Vrsn_2_0))
+        holder_app.vault.rgy.store.accept(rip.said, 0, rip)
+        holder_app.vault.rgy.store.accept(rip.said, 1, bup)
+        holder_app.vault.dhke.finish_pending_grants()
+        assert holder_app.vault.exc.complete(grant.said)
+        admit, _ = ipexing.admit(holder_app.vault, holder, grant.said)
+        assert holder_app.vault.exc.complete(admit.said)
+        assert credentialing.credential(holder_app.vault, acdc.said)['status']['et'] == 'issued'
+
+
+def test_variant_b_grant_expires_without_proof(ipex_vaults, monkeypatch):
+    from datetime import timedelta
+    from keri.acdc import Regery, acdcmap, grant as ipexGrant, loadHandlers, regcept
+    from keri.help import helping
+    holder_app = ipex_vaults('vbx-holder')
+    holder = holder_app.hby.makeHab(name='holder')
+    with habbing.openHby(name='vbx-issuer', temp=True, version=kering.Vrsn_2_0) as issuer_hby, \
+            _closing(Regery(hby=issuer_hby, name='vbx-issuer', temp=True)) as issuer_rgy:
+        issuer = issuer_hby.makeHab(name='issuer')
+        loadHandlers(issuer_hby, issuer_hby.exc, _Mock(), rgy=issuer_rgy)
+        rip = regcept(israid=issuer.pre)
+        acdc = acdcmap(israid=issuer.pre, iseaid=holder.pre, regid=rip.said,
+                       attribute=dict(d='', role='member'))
+        issuer.interact(data=[dict(i=rip.said, s='0', d=rip.said)])
+        grant, atc = ipexGrant(issuer, holder.pre, 'Issue', origin=acdc)
+        _deliver_ipex(holder_app.vault, issuer.replay(gvrsn=kering.Vrsn_2_0))
+        _deliver_ipex(holder_app.vault, bytes(grant.raw) + bytes(atc))
+        assert grant.said in holder_app.vault.auxiliary.grants
+        assert holder_app.hby.db.epse.get(keys=(grant.said,)) is not None
+        later = helping.nowUTC() + timedelta(seconds=301)
+        monkeypatch.setattr(helping, 'nowUTC', lambda: later)
+        _retry_ipex(holder_app.vault)
+        assert grant.said not in holder_app.vault.auxiliary.grants
+        assert holder_app.hby.db.epse.get(keys=(grant.said,)) is None
