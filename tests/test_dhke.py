@@ -189,16 +189,19 @@ def test_issuer_hook_establishes_salt_and_deletes_private_key(ipex_vaults, monke
             == auxiliary.open_salt(pair.receiver.vault, held.salt).qb64)
 
 
-def test_repeated_query_resends_saved_reply_without_new_keys(ipex_vaults, monkeypatch):
+@pytest.mark.parametrize('legacy', [False, True], ids=['peer_pk', 'stored-before-peer_pk'])
+def test_repeated_query_resends_saved_reply_without_new_keys(ipex_vaults, monkeypatch, legacy):
     network = Network(monkeypatch)
-    pair = issued_pair(ipex_vaults, network, 'hook-repeat')
+    pair = issued_pair(ipex_vaults, network, f'hook-repeat-{legacy}')
     grant = prepared_grant(pair)
     stream = _query_to_holder(pair, grant)
     first = _holder_round(pair, grant)
     first.reply_sent, first.attempts, first.query_sent_at = True, 2, 1_000_000.0
+    if legacy:
+        first.peer_pk = ''          # a round stored before peer_pk existed keeps the old resend
     pair.receiver.vault.db.dhke.pin((pair.regk, auxiliary.exchange_id(grant), auxiliary.ISSUEE), first)
     pair.receiver.close_vault()
-    pair.receiver = network.add(ipex_vaults('hook-repeat-holder'))
+    pair.receiver = network.add(ipex_vaults(f'hook-repeat-{legacy}-holder'))
     _deliver_ipex(pair.receiver.vault, stream)
     again = _holder_round(pair, grant)
     assert (again.pk, again.salt, again.reply) == (first.pk, first.salt, first.reply)
@@ -1330,7 +1333,7 @@ def test_undecodable_round_blocks_nothing_and_leaks_nothing(ipex_vaults, monkeyp
     newer = dict(role='issuee', grant='Enewergrant', peer=pair.issuer.pre, salt=Salter().qb64, renamed='x')
     seed_raw_round(pair.receiver.vault, ('Enewerreg', 'Enewerxid', auxiliary.ISSUEE), newer)
     kept = auxiliary.rounds(pair.receiver.vault, 'Enewerreg', auxiliary.ISSUEE)
-    assert [record.salt for _, record in kept] == [newer['salt']]
+    assert [(record.salt, record.peer_pk) for _, record in kept] == [(newer['salt'], '')]   # defaulted
     payloads = record_payloads(monkeypatch)
     with debug_capture(caplog):
         grant = _send_grant(pair, network)
@@ -1611,3 +1614,39 @@ def test_late_reply_to_an_older_grant_does_not_take_the_salt(monkeypatch):
             assert auxiliary.issuer_dhke_state(vault, 'Ereg') == 'complete'
         finally:
             db.close()
+
+
+def test_requery_with_new_issuer_keys_gets_a_fresh_reply(ipex_vaults, monkeypatch):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'rekeyed')
+    grant = prepared_grant(pair)
+    _query_to_holder(pair, grant)
+    first = _holder_round(pair, grant)
+    assert first.peer_pk == _issuer_round(pair, grant).pk
+    # The holder restarts, so keripy forgets the query; the issuer loses its rows and re-keys.
+    pair.receiver.close_vault()
+    pair.receiver = network.add(ipex_vaults('rekeyed-holder'))
+    pair.sender.vault.auxiliary.clear(grant)
+    pair.sender.vault.db.dhke.rem(keys=(pair.regk, auxiliary.exchange_id(grant), auxiliary.ISSUER))
+    _query_to_holder(pair, grant)
+    again, issuer = _holder_round(pair, grant), _issuer_round(pair, grant)
+    assert again.peer_pk == issuer.pk != first.peer_pk
+    assert again.pk != first.pk and again.reply != first.reply      # not the old reply replayed
+    _deliver_ipex(pair.sender.vault, again.reply.encode())
+    issuer = _issuer_round(pair, grant)
+    assert (auxiliary.open_salt(pair.sender.vault, issuer.salt).qb64
+            == auxiliary.open_salt(pair.receiver.vault, again.salt).qb64)
+
+
+def test_reply_for_a_replaced_issuer_round_is_ignored(ipex_vaults, monkeypatch):
+    pair = issued_pair(ipex_vaults, Network(monkeypatch), 'replaced')
+    grant = prepared_grant(pair)
+    _query_to_holder(pair, grant)                     # keripy holds the query with the first key
+    keys = (pair.regk, auxiliary.exchange_id(grant), auxiliary.ISSUER)
+    record = pair.sender.vault.db.dhke.get(keys)
+    pk, sk = pysodium.crypto_box_keypair()            # the stored round no longer matches that query
+    record.pk, record.sk_cipher = Encrypter(raw=pk).qb64, auxiliary.seal_key(pair.sender.vault, sk)
+    pair.sender.vault.db.dhke.pin(keys, record)
+    _deliver_ipex(pair.sender.vault, _holder_round(pair, grant).reply.encode())
+    after = pair.sender.vault.db.dhke.get(keys)
+    assert after.sk_cipher == record.sk_cipher and after.salt == ''

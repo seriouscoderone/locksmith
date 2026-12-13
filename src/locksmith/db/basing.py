@@ -97,6 +97,7 @@ class DhkeRound:
     dt: str = ''                  # issuer: query timestamp, kept to rebuild an identical query
     kind: str = 'JSON'            # query body serialization kind
     pk: str = ''                  # this side's X25519 public key qb64 (code 'C')
+    peer_pk: str = ''             # issuee only: the issuer's public key this round answered
     sk_cipher: str = ''           # issuer only: private key until the round is established or closed
     salt: str = ''                # shared salt once established
     reply: str = ''               # issuee only: signed reply stream (raw + attachments)

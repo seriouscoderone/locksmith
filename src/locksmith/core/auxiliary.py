@@ -444,13 +444,16 @@ class LocksmithAuxiliaryHandler(auxing.AuxiliaryHandler):
                 return
         db = self.vault.db
         existing = {regk: get_round(self.vault, (regk, xid, ISSUEE)) for regk in issuer_keys}
-        if any(existing.values()):
+        # A round stored before peer_pk existed has none, and keeps the old resend.
+        if any(existing.values()) and all(record is not None and record.peer_pk in ('', issuer_keys[regk])
+                                          for regk, record in existing.items()):
             # A resend: the issuer has not seen our reply. Send the same one again, without backoff.
             for regk, record in existing.items():
-                if record is not None:
-                    record.reply_sent, record.attempts, record.query_sent_at = False, 0, 0.0
-                    db.dhke.pin((regk, xid, ISSUEE), record)
+                record.reply_sent, record.attempts, record.query_sent_at = False, 0, 0.0
+                db.dhke.pin((regk, xid, ISSUEE), record)
             return
+        # Otherwise the issuer re-keyed this exchange (it lost its rounds): the old reply would
+        # give it a different salt, so answer afresh. The issuer can no longer use the old salt.
         keys, salts = {}, {}
         for regk, issuer_pk in issuer_keys.items():
             pk, sk = pysodium.crypto_box_keypair()
@@ -462,16 +465,22 @@ class LocksmithAuxiliaryHandler(auxing.AuxiliaryHandler):
         for regk in issuer_keys:
             db.dhke.pin((regk, xid, ISSUEE), DhkeRound(
                 role=ISSUEE, grant=grant.said, peer=grant.pre, kind=query.kind,
-                pk=keys[regk].qb64, salt=seal_salt(self.vault, salts[regk]),
+                pk=keys[regk].qb64, peer_pk=issuer_keys[regk], salt=seal_salt(self.vault, salts[regk]),
                 reply=stream, established_at=now))
         self.vault.signals.emit_doer_event('Dhke', 'established', {'grant': grant.said, 'role': ISSUEE})
 
     def _establish(self, xid, holder_keys):
         db, now, changed = self.vault.db, helping.nowIso8601(), False
+        # keripy matched the reply to this query: only a round whose key it sent can use the reply.
+        request = self.requests.get((xid, auxing.DHKE_ROUTE))
+        sent = request[0].ked['q'].get('pk', {}) if request is not None else {}
         for regk, holder_pk in holder_keys.items():
             record = get_round(self.vault, (regk, xid, ISSUER))
             if record is None or not record.sk_cipher:
                 continue  # Not a round this wallet opened, or already closed.
+            if sent.get(regk) != record.pk:
+                logger.warning('DHKE reply for registry %s answers a key this round did not send; ignored', regk)
+                continue
             salt = derive_salt(holder_pk, open_key(self.vault, record.sk_cipher))
             record.salt, record.sk_cipher, record.established_at = seal_salt(self.vault, salt), '', now
             db.dhke.pin((regk, xid, ISSUER), record)
