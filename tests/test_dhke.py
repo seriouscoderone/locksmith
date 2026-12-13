@@ -1103,11 +1103,13 @@ def _keripy_issuer(hby, rgy, holder, ax=None):
 
 
 @pytest.mark.parametrize('ax', [None, [True]], ids=['plain', 'ax'])
-def test_variant_b_grant_from_keripy_issuer_is_accepted(ipex_vaults, ax):
+def test_variant_b_grant_from_keripy_issuer_is_accepted(ipex_vaults, monkeypatch, caplog, ax):
     holder_app = ipex_vaults(f'vb-holder-{bool(ax)}')
     vault = holder_app.vault
     holder = holder_app.hby.makeHab(name='holder')
-    with habbing.openHby(name=f'vb-issuer-{bool(ax)}', temp=True, version=kering.Vrsn_2_0) as issuer_hby, \
+    payloads = record_payloads(monkeypatch)
+    # Log hygiene on the variant-B path too, where DhkeDoer passes derived blinders to retryGrant.
+    with debug_capture(caplog), habbing.openHby(name=f'vb-issuer-{bool(ax)}', temp=True, version=kering.Vrsn_2_0) as issuer_hby, \
             closing(Regery(hby=issuer_hby, name=issuer_hby.name, temp=True)) as issuer_rgy:
         issuer, issuer_aux, rip, acdc, grant, atc = _keripy_issuer(issuer_hby, issuer_rgy, holder, ax)
         issuer_hby.psr.parse(ims=bytearray(holder.replay(gvrsn=kering.Vrsn_2_0)))
@@ -1167,6 +1169,12 @@ def test_variant_b_grant_from_keripy_issuer_is_accepted(ipex_vaults, ax):
         issuer_hby.psr.parseOneBare(ims=bytearray(admit.raw) + admit_atc, framed=False)
         assert issuer_hby.db.exns.get(keys=(admit.said,)) is not None
         assert issuer_hby.db.erpy.get(keys=(grant.said,)).qb64 == admit.said
+    held = vault.db.dhke.get((rip.said, grant.said, auxiliary.ISSUEE))
+    derived = [auxiliary.open_blinder(vault, value) for value in held.derived.values() if value]
+    assert [proof.qb64 for proof in derived] == [issued.qb64]     # the check below is not vacuous
+    secrets = [salt.qb64, auxiliary.open_salt(vault, held.salt).qb64, issued,
+               Matter(raw=private, code=MtrDex.X25519_Private).qb64]
+    assert_no_secret(secrets, caplog.text, *payloads)
 
 
 def test_variant_b_grant_expires_without_proof(ipex_vaults, monkeypatch):
