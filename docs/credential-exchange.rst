@@ -208,8 +208,8 @@ before you open it, so the issuer can tell the Grant was received.
 When the exchange did not happen, the holder sees this when adding the credential:
 "This issuer doesn't support revocation visibility. If it is revoked later, you won't
 see it." After a revocation, the credential's details show "Revocation status
-unavailable: the issuer did not complete key exchange"; the credential list still shows
-"Unknown state".
+unavailable: key exchange with the issuer was not completed"; the credential list still
+shows "Unknown state".
 
 The issuer sees the exchange state as **Key exchange** in the credential's
 **Verification details**:
@@ -219,11 +219,20 @@ The issuer sees the exchange state as **Key exchange** in the credential's
 - ``not completed``: every key exchange closed without completing, for example because
   the holder's wallet never replied, or the Grant was declined or expired.
 - ``not started``: no key exchange was sent for this credential.
+- ``not applicable``: Locksmith does not use key exchange for this credential, because
+  it was issued to an identifier in the same wallet or by a group identifier.
 
 When a revocation would not reach the holder, the **Revoke credential** dialog warns:
 "The holder has not completed key exchange, so they will not see this revocation.
-Verifiers will no longer see it as issued."
+Verifiers will no longer see it as active."
 Revocation is never blocked.
+
+Deleting a credential also deletes the key exchange data it no longer needs. For a
+received credential, that is the exchange data of its own Grant and of finished Grants
+for it, unless another accepted credential uses the same registry; a Grant you have not
+answered yet keeps its data. For an issued credential, it is the finished key exchanges
+of that credential; one still in progress is kept, and its private key is deleted when it
+closes.
 
 Limits
 ------
