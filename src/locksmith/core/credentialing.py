@@ -20,6 +20,7 @@ from keri.help import helping
 from keri.peer import exchanging
 
 from locksmith import resources_rc  # noqa: F401 - register bundled schemas
+from locksmith.core import auxiliary
 from locksmith.core.receipting import LocksmithReceiptor
 from locksmith.core.receipt_review import ReceiptReview, describe_receipt_event
 from locksmith.db.basing import IssuedCredential, PendingIssuance
@@ -178,9 +179,7 @@ def authentication(vault, nest):
     """Use the pinned native issuer policy; do not infer it from the Grant signer."""
     acdc = nest.serder
     if acdc.sad.get('rd'):
-        proofs = [Blinder(clan=clan, qb64=b''.join(part.qb64b for part in proof))
-                  for clan, groups in ((BlindState, nest.bsqs), (BoundState, nest.bsss))
-                  for proof in groups]
+        proofs = auxiliary.nest_proofs(nest)
         state = credential_state(vault, acdc, blinders=proofs)
         return {'et': state.state, 'dt': state.stamp, 'auth': 'registry'}
     # Keripy has no public standalone issuer-authentication entry point yet.
