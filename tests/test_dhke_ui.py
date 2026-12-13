@@ -236,7 +236,9 @@ def test_issuer_state_and_revoke_warning(ipex_vaults, monkeypatch, qapp):
     assert auxiliary.issuer_dhke_state(pair.sender.vault, pair.regk) == 'not started'
     dialog = RevokeCredentialDialog(pair.sender, pair.said, 'Example credential')
     dialog.show()
-    assert any('will not see this revocation' in text for text in _labels(dialog))
+    # Verifiers have no shared salt either: after the revocation they see "Unknown state".
+    assert ('The holder has not completed key exchange, so they will not see this revocation. '
+            'Verifiers will no longer see it as issued.') in _labels(dialog)
     assert dialog.revoke_button.isEnabled()
 
 
