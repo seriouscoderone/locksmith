@@ -335,8 +335,13 @@ def delete_credential(vault, said, received=False):
             logger.exception('Accepted credential %s could not be read; keeping its DHKE salts', said)
     store = vault.db.accepted if received else vault.db.issued
     removed = store.rem(keys=(said,))
-    if removed and regk and issuer and regk not in auxiliary.accepted_registries(vault):
-        auxiliary.forget_issuee_rounds(vault, regk, issuer)
+    if removed and regk and issuer:
+        try:
+            if regk not in auxiliary.accepted_registries(vault):
+                auxiliary.forget_issuee_rounds(vault, regk, issuer)
+        except Exception as ex:
+            # The credential is already deleted; DHKE cleanup is best effort. Type only.
+            logger.warning('DHKE rounds of %s could not be forgotten: %s', said, type(ex).__name__)
     return removed
 
 

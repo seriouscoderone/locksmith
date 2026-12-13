@@ -70,7 +70,12 @@ class IpexHandler(ipexing.IpexHandler):
             # keripy clears auxiliary rounds in handle(), which is skipped above for our own replies.
             prior = self.hby.db.exns.get(keys=(serder.ked.get('p', ''),))
             if prior is not None and prior.ked.get('r') == '/ipex/grant':
-                auxing.clearAuxiliary(self.hby, prior)
+                try:
+                    auxing.clearAuxiliary(self.hby, prior)
+                except Exception as ex:
+                    # In-memory DHKE state only; never fail our own reply over it. Type only.
+                    logger.warning('Auxiliary state for Grant %s could not be cleared: %s',
+                                   prior.said, type(ex).__name__)
         if self.signals is not None:
             self.signals.emit_doer_event('Ipex', 'saved', {'said': serder.said})
 
@@ -945,8 +950,14 @@ def admit(vault, hab, grant_said, message='', *, send=False):
         # Save consent before the native builder can create an AX anchor.
         vault.db.receipts.put((hab.pre, grant_said), receipt)
         if vault.hby.db.erpy.get((grant_said,)) is None:
-            exn, atc = ipexing.admit(hab, message, grant, kind=kering.Kinds.json,
-                                     blinders=auxiliary.grant_blinders(vault, grant))
+            try:
+                blinders = auxiliary.grant_blinders(vault, grant)
+            except Exception as ex:
+                # Acceptance never depends on DHKE. Type only: the holder's salts are secrets.
+                logger.warning('Derived registry proofs for Grant %s could not be read: %s',
+                               grant_said, type(ex).__name__)
+                blinders = []
+            exn, atc = ipexing.admit(hab, message, grant, kind=kering.Kinds.json, blinders=blinders)
             prepare(vault, hab, exn, atc)
     elif send and not receipt.send:
         receipt.send = True

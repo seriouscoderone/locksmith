@@ -19,6 +19,7 @@ from keri.help import helping
 from locksmith.core import auxiliary, credentialing, dhke, ipexing, signals
 from locksmith.db.basing import DhkeRound, LocksmithBaser
 from dhke_harness import Network, issued_pair, prepared_grant
+from test_credentialing import _issue
 from test_keri_v2_compat import _deliver_ipex, _retry_ipex, ipex_vaults as ipex_vaults
 
 
@@ -1523,4 +1524,68 @@ def test_dhke_doer_logs_failures_by_type_only(ipex_vaults, monkeypatch, caplog, 
                     'Escrowed Grant Eescrowed could not be retried', 'Accepted credential Eaccepted could not be read'):
         assert f'{message}: ConversionError' in caplog.text, message
     assert 'Traceback' not in caplog.text
+    assert_no_secret([secret], caplog.text)
+
+
+def test_unreadable_holder_salts_do_not_block_admit(ipex_vaults, monkeypatch, caplog):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'admit-blinders')
+    grant = _send_grant(pair, network)
+    secret = Salter().qb64
+
+    def corrupt(vault, grant):
+        raise leaky_error(secret)
+    monkeypatch.setattr(auxiliary, 'grant_blinders', corrupt)
+    with debug_capture(caplog):
+        _accept(pair, grant, network)                     # submitted, and the issuer has the Admit
+    assert f'Derived registry proofs for Grant {grant.said} could not be read: ConversionError' in caplog.text
+    assert_no_secret([secret], caplog.text)
+
+
+def test_failing_auxiliary_clear_does_not_block_a_local_admit(ipex_vaults, monkeypatch, caplog):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'admit-clear')
+    grant = _send_grant(pair, network)
+    secret = Salter().qb64
+
+    def corrupt(hby, grant):
+        raise leaky_error(secret)
+    monkeypatch.setattr(ipexing.auxing, 'clearAuxiliary', corrupt)
+    with debug_capture(caplog):
+        admit, _ = ipexing.admit(pair.receiver.vault, pair.holder, grant.said)
+    assert pair.receiver.vault.exc.complete(admit.said)
+    assert pair.receiver.hby.db.erpy.get(keys=(grant.said,)).qb64 == admit.said
+    assert f'Auxiliary state for Grant {grant.said} could not be cleared: ConversionError' in caplog.text
+    assert_no_secret([secret], caplog.text)
+
+
+def test_issuer_applicable_skips_group_issuers_and_local_recipients(ipex_vaults, monkeypatch):
+    pair = issued_pair(ipex_vaults, Network(monkeypatch), 'applicable')
+    grant = prepared_grant(pair)
+    assert auxiliary.issuer_applicable(pair.sender.vault, pair.issuer, grant)      # positive control
+    with monkeypatch.context() as patch:
+        # A real group needs multisig inception; treat the issuer's own Hab class as the group class.
+        patch.setattr(auxiliary, 'GroupHab', type(pair.issuer))
+        assert not auxiliary.issuer_applicable(pair.sender.vault, pair.issuer, grant)
+    local = pair.sender.hby.makeHab(name='local-holder')
+    said = _issue(pair.sender, pair.schema, local)
+    local_grant, atc = ipexing.grant(pair.sender.vault, pair.issuer, said, local.pre)
+    ipexing.prepare(pair.sender.vault, pair.issuer, local_grant, atc)
+    assert not auxiliary.issuer_applicable(pair.sender.vault, pair.issuer, local_grant)
+
+
+def test_failing_dhke_cleanup_does_not_block_deletion(ipex_vaults, monkeypatch, caplog):
+    network = Network(monkeypatch)
+    pair = issued_pair(ipex_vaults, network, 'delete-guard')
+    grant = _send_grant(pair, network)
+    _accept(pair, grant, network)
+    secret = Salter().qb64
+
+    def corrupt(*args, **kwa):
+        raise leaky_error(secret)
+    monkeypatch.setattr(auxiliary, 'accepted_registries', corrupt)
+    with debug_capture(caplog):
+        assert credentialing.delete_credential(pair.receiver.vault, pair.said, received=True)
+    assert pair.receiver.vault.db.accepted.get((pair.said,)) is None
+    assert f'DHKE rounds of {pair.said} could not be forgotten: ConversionError' in caplog.text
     assert_no_secret([secret], caplog.text)
