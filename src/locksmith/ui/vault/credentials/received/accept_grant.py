@@ -339,11 +339,11 @@ class AcceptGrantDialog(LocksmithDialog):
             self.vault.signals.emit_doer_event("Ipex", "accepted", {'said': serder.said})
             self._save_admit_to_file(serder.said, stream)
         except Exception as error:
-            # Only Locksmith's own refusals are written for people. Other errors can quote
-            # wallet secrets (keripy's ConversionError quotes the material), so show and log less.
+            # keripy's ExtractionError family (ConversionError, DeserializeError) quotes the
+            # material it failed to read, which can be a wallet secret. Show its text for no other.
             logger.warning('Failed to accept credential: %s', type(error).__name__)
-            self.show_error(f"Failed to accept credential: {error}" if isinstance(error, kering.ValidationError)
-                            else "Failed to accept credential.")
+            self.show_error("Failed to accept credential." if isinstance(error, kering.ExtractionError)
+                            else f"Failed to accept credential: {error}")
             self._reset_button()
 
     def _send_admit_async(self):
@@ -374,8 +374,8 @@ class AcceptGrantDialog(LocksmithDialog):
                                     {'said': self._pending_said, 'error': record.error})
         except Exception as error:
             logger.warning('Failed to submit credential acknowledgment: %s', type(error).__name__)
-            self.show_error(f"Failed to submit acknowledgment: {error}" if isinstance(error, kering.ValidationError)
-                            else "Failed to submit acknowledgment.")
+            self.show_error("Failed to submit acknowledgment." if isinstance(error, kering.ExtractionError)
+                            else f"Failed to submit acknowledgment: {error}")
             self._reset_button()
             receipt = self.vault.db.receipts.get((self.recipient, self.grant_said))
             if receipt is not None and receipt.send:

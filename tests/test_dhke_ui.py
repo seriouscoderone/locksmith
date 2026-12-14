@@ -343,6 +343,45 @@ def test_accept_dialog_shows_no_unexpected_error_text(ipex_vaults, monkeypatch, 
     assert shown[-1] == 'Failed to accept credential: Grant is not addressed to the selected identifier'
 
 
+def test_accept_dialog_hides_every_extraction_error(ipex_vaults, monkeypatch, qapp, caplog):
+    pair = issued_pair(ipex_vaults, Network(monkeypatch), 'ui-extraction')
+    grant = prepared_grant(pair)
+    secret = Salter().qb64
+    shown = []
+    for kind in (kering.ExtractionError, kering.ConversionError, kering.DeserializeError, kering.VersionError):
+        def leaky(*args, **kwa):
+            raise kind(f'Invalid Base64 material = {secret}.')
+        monkeypatch.setattr(accept_grant.ipexing, 'admit', leaky)
+        with debug_capture(caplog):
+            for save in (True, False):
+                dialog = AcceptGrantDialog(app=pair.receiver, parent=QWidget(), grant_said=grant.said, save=save)
+                monkeypatch.setattr(dialog, 'show_error', shown.append)
+                dialog._save_admit_sync() if save else dialog._send_admit_async()
+    assert shown == ['Failed to accept credential.', 'Failed to submit acknowledgment.'] * 4
+    assert_no_secret([secret], caplog.text)
+
+
+def test_accept_dialog_keeps_the_route_repair_text(ipex_vaults, monkeypatch, qapp):
+    pair = issued_pair(ipex_vaults, Network(monkeypatch), 'ui-noroute')
+    grant = prepared_grant(pair)
+    monkeypatch.setattr(ipexing, 'delivery_route', lambda *args, **kwa: None)
+    dialog = AcceptGrantDialog(app=pair.receiver, parent=QWidget(), grant_said=grant.said, save=False)
+    shown = []
+    monkeypatch.setattr(dialog, 'show_error', shown.append)
+    dialog._send_admit_async()
+    assert shown == ['Failed to submit acknowledgment: No explicit delivery route is available. Import an '
+                     'introduction with an HTTP or HTTPS mailbox, agent, or controller address.']
+    assert dialog.admit_button.isEnabled()
+
+    def unready(*args, **kwa):
+        raise kering.ConfigurationError('This identifier cannot receive replies.')
+    monkeypatch.setattr(accept_grant.ipexing, 'admit', unready)
+    dialog = AcceptGrantDialog(app=pair.receiver, parent=QWidget(), grant_said=grant.said, save=True)
+    monkeypatch.setattr(dialog, 'show_error', shown.append)
+    dialog._save_admit_sync()
+    assert shown[-1] == 'Failed to accept credential: This identifier cannot receive replies.'
+
+
 def test_key_exchange_not_applicable_without_dhke(ipex_vaults, monkeypatch, qapp):
     pair = issued_pair(ipex_vaults, Network(monkeypatch), 'ui-notapplicable')
     views = []  # kept referenced until teardown; see test_view_dialogs_show_status_detail_and_key_exchange
