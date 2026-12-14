@@ -220,7 +220,8 @@ The issuer sees the exchange state as **Key exchange** in the credential's
   the holder's wallet never replied, or the Grant was declined or expired.
 - ``not started``: no key exchange was sent for this credential.
 - ``not applicable``: Locksmith does not use key exchange for this credential, because
-  it was issued to an identifier in the same wallet or by a group identifier.
+  it has no recipient, or was issued to an identifier in the same wallet or by a group
+  identifier.
 
 When a revocation would not reach the holder, the **Revoke credential** dialog warns:
 "The holder has not completed key exchange, so they will not see this revocation.
