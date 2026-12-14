@@ -103,6 +103,17 @@ def dhke_registries(grant, nests):
 _unreadable = set()  # keys of undecodable rows already logged in this process
 
 
+def _read_round(raw):
+    """(the stored row as a DhkeRound, None) or (None, why it cannot be decoded, by type only)."""
+    try:
+        record = helping.datify(DhkeRound, json.loads(bytes(raw).decode('utf-8')))
+        if isinstance(record, DhkeRound):
+            return record, ''
+        return None, 'not a DHKE round'
+    except Exception as ex:
+        return None, type(ex).__name__
+
+
 def _decode_round(keys, raw):
     """A stored row as a DhkeRound, or None (logged once, by key only) if it cannot be decoded.
 
@@ -111,13 +122,9 @@ def _decode_round(keys, raw):
     one at a time, with keripy's helping.datify (which calls DhkeRound._der), the same
     way Komer decodes JSON.
     """
-    try:
-        record = helping.datify(DhkeRound, json.loads(bytes(raw).decode('utf-8')))
-        if isinstance(record, DhkeRound):
-            return record
-        error = 'not a DHKE round'
-    except Exception as ex:
-        error = type(ex).__name__
+    record, error = _read_round(raw)
+    if record is not None:
+        return record
     if keys not in _unreadable:
         _unreadable.add(keys)
         logger.warning('Skipping unreadable DHKE round %s: %s', '.'.join(keys), error)
@@ -128,7 +135,7 @@ def round_items(vault, regk=None):
     """Every readable stored round, or those of one registry, as ((regk, xid, role), DhkeRound) pairs.
 
     An undecodable row is skipped, so it cannot hide the others or stop the caller. Every
-    read of the round store goes through this function or ``get_round``.
+    read of the round store goes through this function or ``_raw_round``.
     """
     store = vault.db.dhke
     top = f'{regk}{store.sep}'.encode() if regk else b''
@@ -140,11 +147,26 @@ def round_items(vault, regk=None):
     return items
 
 
+def _raw_round(vault, keys):
+    store = vault.db.dhke
+    return vault.db.getVal(db=store.sdb, key=store.sep.join(keys).encode('utf-8'))
+
+
 def get_round(vault, keys):
     """The stored round at (regk, xid, role), or None if there is none or it cannot be decoded."""
-    store = vault.db.dhke
-    raw = vault.db.getVal(db=store.sdb, key=store.sep.join(keys).encode('utf-8'))
+    raw = _raw_round(vault, keys)
     return _decode_round(tuple(keys), raw) if raw is not None else None
+
+
+def _store_new_round(vault, keys, record):
+    """Add a round, replacing an undecodable row at its key but never a readable round."""
+    raw = _raw_round(vault, keys)
+    error = _read_round(raw)[1] if raw is not None else ''
+    if not error:
+        vault.db.dhke.put(keys, record)
+        return
+    vault.db.dhke.pin(keys, record)
+    logger.warning('Replacing unreadable DHKE round %s: %s', '.'.join(keys), error)
 
 
 def rounds(vault, regk, role):
@@ -220,9 +242,10 @@ def issuer_query(vault, hab, grant):
                                    dt=first.dt, kind=first.kind)
     if fresh:
         # Store the rounds only once keripy has accepted the query, so a refused build
-        # leaves no private key behind.
+        # leaves no private key behind. An undecodable row at a round's key would otherwise
+        # keep that exchange from ever establishing.
         for regk in regks:
-            vault.db.dhke.put((regk, xid, ISSUER), stored[regk])
+            _store_new_round(vault, (regk, xid, ISSUER), stored[regk])
     return bytes(serder.raw) + bytes(atc)
 
 

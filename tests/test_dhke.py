@@ -254,6 +254,37 @@ def test_rebuilt_query_is_byte_identical(ipex_vaults, monkeypatch):
     assert (auxiliary.exchange_id(grant), '/ipex/dhke') in pair.sender.vault.auxiliary.requests
 
 
+def test_undecodable_row_on_the_round_key_is_replaced(ipex_vaults, monkeypatch, caplog):
+    pair = issued_pair(ipex_vaults, Network(monkeypatch), 'hook-replace')
+    grant = prepared_grant(pair)
+    secret = Salter().qb64
+    keys = (pair.regk, auxiliary.exchange_id(grant), auxiliary.ISSUER)
+    seed_raw_round(pair.sender.vault, keys, [secret, 'sk_cipher'])
+    with debug_capture(caplog):
+        _query_to_holder(pair, grant)
+        _deliver_ipex(pair.sender.vault, _holder_round(pair, grant).reply.encode())
+    issuer, held = _issuer_round(pair, grant), _holder_round(pair, grant)
+    assert issuer.grant == grant.said and issuer.salt and not issuer.sk_cipher
+    assert (auxiliary.open_salt(pair.sender.vault, issuer.salt).qb64
+            == auxiliary.open_salt(pair.receiver.vault, held.salt).qb64)
+    assert f'Replacing unreadable DHKE round {".".join(keys)}: ' in caplog.text
+    assert_no_secret([secret], caplog.text)
+
+
+def test_decodable_round_is_not_overwritten(ipex_vaults, monkeypatch):
+    pair = issued_pair(ipex_vaults, Network(monkeypatch), 'hook-keep')
+    grant = prepared_grant(pair)
+    first = auxiliary.issuer_query(pair.sender.vault, pair.issuer, grant)
+    kept = _issuer_round(pair, grant)
+    pair.sender.vault.auxiliary.clear(grant)
+    monkeypatch.setattr(auxiliary, 'get_round', lambda *args, **kwa: None)   # as if no row were found
+    assert auxiliary.issuer_query(pair.sender.vault, pair.issuer, grant) != first   # new keys
+    assert _issuer_round(pair, grant) == kept
+    monkeypatch.undo()
+    pair.sender.vault.auxiliary.clear(grant)
+    assert auxiliary.issuer_query(pair.sender.vault, pair.issuer, grant) == first
+
+
 def test_failed_query_build_persists_nothing(ipex_vaults, monkeypatch):
     pair = issued_pair(ipex_vaults, Network(monkeypatch), 'hook-refused')
     grant = prepared_grant(pair)
