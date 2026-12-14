@@ -15,8 +15,8 @@ from PySide6.QtWidgets import (
 from keri import Vrsn_2_0
 from keri.core import Parser
 from locksmith.ui import colors
-from locksmith.core import credentialing
-from locksmith.ui.vault.credentials.presentation import attribute_view, credential_details, credential_name, identifier_name, date_label, status_label, show_delegations
+from locksmith.core import auxiliary, credentialing
+from locksmith.ui.vault.credentials.presentation import attribute_view, credential_details, credential_name, identifier_name, date_label, status_detail, show_delegations
 from locksmith.ui.toolkit.widgets.collapsible import CollapsibleSection
 
 from locksmith.ui.toolkit.widgets import (
@@ -133,6 +133,16 @@ class ViewIssuedCredentialDialog(LocksmithDialog):
         auth = self.credential['status'].get('auth')
         details.addWidget(QLabel('Authentication: ' + {'anchor': 'Issuer KEL anchor',
             'signature': 'Issuer signature', 'registry': 'Registry'}.get(auth, 'Not currently verified')))
+        if not self.received and not self.grant_said and self.credential['sad'].get('rd'):
+            try:
+                state = auxiliary.issuer_dhke_state(self.app.vault, self.credential['sad']['rd'],
+                                                    issuer=self.credential['sad']['i'],
+                                                    recipient=self.credential['recipient'])
+            except Exception as ex:
+                # DHKE rounds hold secrets, so log the exception type only.
+                logger.warning('Key exchange state could not be read: %s', type(ex).__name__)
+                state = 'not applicable'
+            details.addWidget(QLabel('Key exchange: ' + state))
         for label, pre in (('Issuer AID', self.credential['sad']['i']),
                            ('Credential subject AID', self.credential['subject']),
                            ('Received by AID', self.credential['recipient'] if self.received else None)):
@@ -217,7 +227,7 @@ class ViewIssuedCredentialDialog(LocksmithDialog):
 
         # Determine credential status
         status = self.credential.get("status", {})
-        status_text = status_label(status)
+        status_text = status_detail(status)
 
         self.status_field = LocksmithLineEdit("Status")
         self.status_field.setText(status_text)

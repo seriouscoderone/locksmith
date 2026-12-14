@@ -139,6 +139,14 @@ class ReceivedCredentialsListPage(CredentialInventoryPage):
 
         logger.info("ReceivedCredentialsListPage initialized with table widget")
 
+    def _on_doer_event(self, name, event, data):
+        # Only a holder round can change a received credential's revocation status.
+        if (name, event) == ('Dhke', 'established'):
+            if data.get('role') == 'issuee':
+                self._refresh_rows()
+            return
+        super()._on_doer_event(name, event, data)
+
     def _load_rows(self, *, reset_page=False):
         """
         Load received credentials data from the opened vault.

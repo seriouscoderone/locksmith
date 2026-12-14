@@ -67,7 +67,9 @@ Issue and send
 5. In the recipient wallet, open Activity and review the Offer. Choose Agree to
    request its authenticated evidence. After the Grant arrives, review it and choose
    Add credential when appropriate. The wallet retains the accepted credential and
-   sends an acknowledgment.
+   sends an acknowledgment. When the issuer supports it, Locksmith completes a key
+   exchange with the issuer before sending the acknowledgment, so the holder can see
+   a later revocation.
 
 Check Accepted in both activity histories and compare the full credential SAID.
 Submitted confirms submission, not recipient acceptance. Closing and reopening
@@ -186,8 +188,58 @@ The current composer supports identity-only roots with simple issuer-to-issuee
 source edges. Each chosen source must belong to the presenting identifier. This
 does not grant control of another party's identifiers or provide their consent.
 
+Revoke a credential
+-------------------
+
+The issuer revokes a credential from **Issued Credentials** by choosing **Revoke** in
+the credential's row actions. The issuer's registry publishes the revocation with its
+content hidden. A verifier that checks the registry afterwards can no longer verify the
+credential as issued: it sees "Unknown state", not "Revoked".
+
+A holder sees **Revoked** only if the issuer and holder completed a key exchange when
+the credential was sent. Locksmith does this automatically: the issuer's wallet sends a
+key exchange request with the credential, and the holder's wallet answers before it
+sends its acknowledgment. Later status changes are hidden with a salt derived from that
+exchange, so only the issuer and the holder can read them.
+
+When a Grant arrives, Locksmith completes a key exchange with the issuer automatically,
+before you open it, so the issuer can tell the Grant was received.
+
+When the exchange did not happen, the holder sees this when adding the credential:
+"This issuer doesn't support revocation visibility. If it is revoked later, you won't
+see it." After a revocation, the credential's details show "Revocation status
+unavailable: key exchange with the issuer was not completed"; the credential list still
+shows "Unknown state".
+
+The issuer sees the exchange state as **Key exchange** in the credential's
+**Verification details**:
+
+- ``complete``: the holder's wallet answered, so the holder can see a revocation.
+- ``pending``: a key exchange is still open, waiting for the holder's wallet.
+- ``not completed``: every key exchange closed without completing, for example because
+  the holder's wallet never replied, or the Grant was declined or expired.
+- ``not started``: no key exchange was sent for this credential.
+- ``not applicable``: Locksmith does not use key exchange for this credential, because
+  it has no recipient, or was issued to an identifier in the same wallet or by a group
+  identifier.
+
+When a revocation would not reach the holder, the **Revoke credential** dialog warns:
+"The holder has not completed key exchange, so they will not see this revocation.
+Verifiers will no longer see it as active."
+Revocation is never blocked.
+
+Deleting a credential also deletes the key exchange data it no longer needs. For a
+received credential, that is the exchange data of its own Grant and of finished Grants
+for it, unless another accepted credential uses the same registry; a Grant you have not
+answered yet keeps its data. For an issued credential, it is the finished key exchanges
+of that credential; one still in progress is kept, and its private key is deleted when it
+closes.
+
 Limits
 ------
+
+Revocation visibility for holders needs a network delivery; credentials exchanged as
+files, and group identifiers, do not get it.
 
 Selective sharing needs issuer authentication that remains valid for the
 selected variant, such as an issuer KEL anchor or registry proof. A signature

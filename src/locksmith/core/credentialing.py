@@ -14,12 +14,13 @@ from hio.base import doing
 from keri import help, kering
 from keri.acdc import Registrar, acdcmap, messaging, regeventing
 from keri.app.habbing import GroupHab
-from keri.core import (Aggor, Compactor, Blinder, BlindState, BoundState, Diger, Noncer, Salter, Number, SerderACDC,
+from keri.core import (Aggor, Compactor, Blinder, BlindState, Diger, Noncer, Salter, Number, SerderACDC,
                        SerderKERI, SealSource, messagize, parsing, scheming)
 from keri.help import helping
 from keri.peer import exchanging
 
 from locksmith import resources_rc  # noqa: F401 - register bundled schemas
+from locksmith.core import auxiliary
 from locksmith.core.receipting import LocksmithReceiptor
 from locksmith.core.receipt_review import ReceiptReview, describe_receipt_event
 from locksmith.db.basing import IssuedCredential, PendingIssuance
@@ -166,10 +167,17 @@ def credential_state(vault, acdc, blinder=None, *, blinders=None):
         if update is None:
             raise kering.MissingChainError(f'Missing registry update {sn} for {regk}')
         updates.append(update)
+    given = blinders if blinders is not None else [blinder]
+    attached = {proof.said for proof in given if proof is not None}
+    given = [proof for proof in given if proof is not None]
+    try:
+        given.extend(auxiliary.derived_blinders(vault, acdc, updates, attached))
+    except Exception as ex:
+        # Best effort: without derived proofs the state degrades to unknown, never to a false value.
+        logger.warning('Derived registry proofs for %s could not be read: %s', acdc.said, type(ex).__name__)
     try:
         return regeventing.vetBinds(rip=rip, updates=updates, db=vault.hby.db,
-                                   acdc=acdc, target=acdc.said,
-                                   blinders=blinders if blinders is not None else [blinder])
+                                   acdc=acdc, target=acdc.said, blinders=given)
     except kering.MissingAnchorError as ex:
         raise kering.MissingChainError(f'Missing issuer KEL evidence for {regk}') from ex
 
@@ -178,9 +186,7 @@ def authentication(vault, nest):
     """Use the pinned native issuer policy; do not infer it from the Grant signer."""
     acdc = nest.serder
     if acdc.sad.get('rd'):
-        proofs = [Blinder(clan=clan, qb64=b''.join(part.qb64b for part in proof))
-                  for clan, groups in ((BlindState, nest.bsqs), (BoundState, nest.bsss))
-                  for proof in groups]
+        proofs = auxiliary.nest_proofs(nest)
         state = credential_state(vault, acdc, blinders=proofs)
         return {'et': state.state, 'dt': state.stamp, 'auth': 'registry'}
     # Keripy has no public standalone issuer-authentication entry point yet.
@@ -207,6 +213,7 @@ def credential(vault, said, received=False, *, grant_said=None):
     created_at, accepted_at, sender = '', '', ''
     exact_grant = grant_said is not None
     if grant_said is None and not received and (record := vault.db.issued.get(keys=(said,))):
+        holder = False
         created_at = record.created_at
         acdc = SerderACDC(raw=record.raw.encode())
         recipient = acdc.iseaid
@@ -256,6 +263,8 @@ def credential(vault, said, received=False, *, grant_said=None):
         if nest is None:
             raise kering.ValidationError('Grant origin evidence is missing')
         acdc = nest.serder
+        # Only the local holder of a direct issuance can have run DHKE for this credential.
+        holder = (sender, recipient) == (acdc.israid, acdc.iseaid) and recipient in vault.hby.prefixes
         proof = exchanging.serializeParsedSubstream(nest)
         artifacts = {other.serder.said: exchanging.serializeParsedSubstream(other)
                      for other in nests if other.serder.said != said}
@@ -267,6 +276,13 @@ def credential(vault, said, received=False, *, grant_said=None):
         status = {'et': 'pending', 'dt': ''}
     except kering.ValidationError:
         status = {'et': 'unknown', 'dt': ''}
+    if holder and status['et'] == 'unknown' and acdc.regid:
+        try:
+            if not auxiliary.issuee_rounds(vault, acdc.regid, acdc.israid):
+                status['reason'] = 'no_shared_salt'
+        except Exception as ex:
+            # The reason is only a hint; never let it hide the credential. Type only: rounds hold secrets.
+            logger.warning('DHKE rounds for %s could not be read: %s', acdc.said, type(ex).__name__)
     schema = acdc.schema
     schemer = (scheming.Schemer(sed=schema) if isinstance(schema, Mapping)
                else vault.hby.db.schema.get(keys=(schema,)))
@@ -293,10 +309,47 @@ def credentials(vault, received=None):
     return [credential(vault, said, received=received is True) for said in credential_saids(vault, received)]
 
 
+def _accepted_registry(vault, said):
+    """The (registry, issuer, Grant SAID) of an accepted credential, read from its retained Grant."""
+    record = vault.db.accepted.get(keys=(said,))
+    if record is None:
+        return None, None, None
+    for nest in exchanging.loadParsedNestedSubstreams(vault.hby, record.grant):
+        if nest.serder.said == said:
+            return nest.serder.sad.get('rd'), nest.serder.sad.get('i'), record.grant
+    return None, None, record.grant
+
+
 def delete_credential(vault, said, received=False):
-    """Remove one wallet entry while retaining signed protocol history."""
+    """Remove one wallet entry while retaining signed protocol history.
+
+    Deleting a received credential also forgets its DHKE salts, unless another accepted
+    credential still uses the same registry. Only rounds of its own Grant or of a closed
+    Grant go: an open re-grant keeps its round, and cleanup prunes it if it closes unused.
+    Deleting an issued credential forgets the closed issuer rounds of its registry; an open
+    round keeps its private key until cleanup closes it. The deletion never depends on
+    DHKE: if the credential cannot be read, its rounds are kept.
+    """
+    regk = issuer = grant_said = None
+    try:
+        if received:
+            regk, issuer, grant_said = _accepted_registry(vault, said)
+        elif (record := vault.db.issued.get(keys=(said,))) is not None:
+            regk = SerderACDC(raw=record.raw.encode()).regid
+    except Exception as ex:
+        logger.warning('Credential %s could not be read; keeping its DHKE rounds: %s', said, type(ex).__name__)
     store = vault.db.accepted if received else vault.db.issued
-    return store.rem(keys=(said,))
+    removed = store.rem(keys=(said,))
+    if removed and regk:
+        try:
+            if not received:
+                auxiliary.forget_issuer_rounds(vault, regk)
+            elif issuer and regk not in auxiliary.accepted_registries(vault):
+                auxiliary.forget_issuee_rounds(vault, regk, issuer, grant_said)
+        except Exception as ex:
+            # The credential is already deleted; DHKE cleanup is best effort. Type only.
+            logger.warning('DHKE rounds of %s could not be forgotten: %s', said, type(ex).__name__)
+    return removed
 
 
 class LoadSchemaDoer(doing.DoDoer):
@@ -776,7 +829,20 @@ class RevokeCredentialDoer(CredentialUpdateDoer):
             else:
                 if credential(self.vault, acdc.said)['status']['et'] != 'issued':
                     raise kering.ValidationError('Wait for verified issuance before revoking')
-                blinder, update = Registrar(rgy=self.vault.rgy).issue(registry, acdc, state='revoked')
+                try:
+                    salt = auxiliary.issuer_salt(self.vault, acdc.regid)
+                except Exception as ex:
+                    # Revocation must never depend on DHKE; log the SAID only, never the salt.
+                    logger.warning('The shared salt for %s could not be read: %s', acdc.said, type(ex).__name__)
+                    salt = None
+                if salt is None:
+                    logger.warning('Revoking %s without a shared salt; the holder will not see this revocation',
+                                   acdc.said)
+                    blinder, update = Registrar(rgy=self.vault.rgy).issue(registry, acdc, state='revoked')
+                else:
+                    # Never pass slow=: Registrar.issue forwards it to blindate (TypeError).
+                    blinder, update = Registrar(rgy=self.vault.rgy).issue(registry, acdc, state='revoked',
+                                                                          salt=salt.qb64)
                 record.blinder = blinder.qb64
                 record.update = update.said
                 record.stream = messagize(serder=acdc, bonds=[blinder.data], framed=False).decode()

@@ -6,7 +6,7 @@ locksmith.core.basing package
 
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 
 from keri.core import SerderACDC
 from keri.db import dbing, koming, subing
@@ -82,6 +82,45 @@ class PendingIssuance:
 class PresentationProof:
     blinder: str
     update: str
+
+
+@dataclass
+class DhkeRound:
+    """One /ipex/dhke round for one registry of one Grant, on one side.
+
+    Keyed (regk, xid, role). Salts and the issuer's private key are ciphertext when the
+    vault has a passcode and plaintext qb64 otherwise, like PendingIssuance.salt.
+    """
+    role: str                     # 'issuer' or 'issuee'
+    grant: str                    # Grant SAID
+    peer: str                     # the other party's AID
+    dt: str = ''                  # issuer: query timestamp, kept to rebuild an identical query
+    kind: str = 'JSON'            # query body serialization kind
+    pk: str = ''                  # this side's X25519 public key qb64 (code 'C')
+    peer_pk: str = ''             # issuee only: the issuer's public key this round answered
+    sk_cipher: str = ''           # issuer only: private key until the round is established or closed
+    salt: str = ''                # shared salt once established
+    reply: str = ''               # issuee only: signed reply stream (raw + attachments)
+    # issuee only: the reply was delivered, on its own or with a submitted Admit. Delivered is
+    # not accepted: an issuer that parsed a saved-to-file Admit first refuses the reply (a
+    # known keripy limitation, tracked separately).
+    reply_sent: bool = False
+    derived: dict = field(default_factory=dict)  # issuee only: '{acdc}.{blid}' -> sealed blinder, '' for a miss
+    established_at: str = ''
+    query_sent_at: float = 0.0    # last transmission, epoch seconds: issuer query or holder reply
+    attempts: int = 0             # issuer: query resends; holder: reply transmissions
+
+    @classmethod
+    def _der(cls, d):
+        """Decode a stored row (keripy's helping.datify calls this).
+
+        A row written by an older or newer Locksmith still decodes: unknown keys are dropped,
+        and missing keys take their defaults ('' for the fields without one).
+        """
+        names = {item.name for item in fields(cls)}
+        values = dict(role='', grant='', peer='')
+        values.update((key, value) for key, value in d.items() if key in names)
+        return cls(**values)
 
 
 @dataclass
@@ -209,6 +248,8 @@ class LocksmithBaser(dbing.LMDBer):
         # Private presentation proofs: one returned blinder/update per (Grant, registry).
         self.presentations = koming.Komer(db=self, subkey='prpf.', klas=PresentationProof)
         self.outbox = koming.Komer(db=self, subkey='outbox.', klas=IpexSubmission)
+        # Shared DHKE salts and in-flight rounds: (registry, exchange, role) -> DhkeRound.
+        self.dhke = koming.Komer(db=self, subkey='dhke.', klas=DhkeRound)
         # Activity history choice per exchange root and direction, valid for one message tip.
         self.archived_exchanges = subing.Suber(db=self, subkey='archivedExchanges.')
         self.inbox = koming.Komer(db=self, subkey='inbox.', klas=MailboxFrame)

@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
 from keri import help, kering
 from keri.peer import exchanging
 
-from locksmith.core import credentialing, ipexing
+from locksmith.core import auxiliary, credentialing, ipexing
 from locksmith.ui import colors
 from locksmith.ui.toolkit.widgets import (
     LocksmithDialog,
@@ -98,6 +98,8 @@ class AcceptGrantDialog(LocksmithDialog):
         self.cancel_button.clicked.connect(self.close)
         self.admit_button.clicked.connect(self._on_admit)
         self.finished.connect(self._disconnect)
+        self.vault.signals.doer_event.connect(self._on_dhke_event)
+        self._dhke_listening = True
 
 
     def _load_grant_message(self):
@@ -206,6 +208,20 @@ class AcceptGrantDialog(LocksmithDialog):
         self.anchor_notice.setStyleSheet(f'color: {colors.WARNING_TEXT};')
         self.anchor_notice.setVisible(self.requires_anchor)
         layout.addWidget(self.anchor_notice)
+        grant = self.vault.hby.db.exns.get(keys=(self.grant_said,))
+        self.dhke_notice = QLabel("This issuer doesn't support revocation visibility. "
+                                  "If it is revoked later, you won't see it.")
+        self.dhke_notice.setWordWrap(True)
+        self.dhke_notice.setStyleSheet(f'color: {colors.WARNING_TEXT};')
+        try:
+            missing = (not self.save and grant is not None
+                       and auxiliary.holder_dhke_state(self.vault, grant, nests=self.nests) == 'none')
+        except Exception as ex:
+            # The note is only a hint; never block Add credential. Type only: DHKE rounds hold secrets.
+            logger.warning('Key exchange state could not be read: %s', type(ex).__name__)
+            missing = False
+        self.dhke_notice.setVisible(missing)
+        layout.addWidget(self.dhke_notice)
         if not self.schema or self.authentication == 'unverified':
             warning = QLabel('Load the schema before adding this credential.' if not self.schema else
                              'Verification is incomplete.')
@@ -323,8 +339,11 @@ class AcceptGrantDialog(LocksmithDialog):
             self.vault.signals.emit_doer_event("Ipex", "accepted", {'said': serder.said})
             self._save_admit_to_file(serder.said, stream)
         except Exception as error:
-            logger.exception("Failed to accept credential")
-            self.show_error(f"Failed to accept credential: {error}")
+            # keripy's ExtractionError family (ConversionError, DeserializeError) quotes the
+            # material it failed to read, which can be a wallet secret. Show its text for no other.
+            logger.warning('Failed to accept credential: %s', type(error).__name__)
+            self.show_error("Failed to accept credential." if isinstance(error, kering.ExtractionError)
+                            else f"Failed to accept credential: {error}")
             self._reset_button()
 
     def _send_admit_async(self):
@@ -354,8 +373,9 @@ class AcceptGrantDialog(LocksmithDialog):
                 self._on_doer_event('Ipex', 'send_failed',
                                     {'said': self._pending_said, 'error': record.error})
         except Exception as error:
-            logger.exception("Failed to submit credential acknowledgment")
-            self.show_error(f"Failed to submit acknowledgment: {error}")
+            logger.warning('Failed to submit credential acknowledgment: %s', type(error).__name__)
+            self.show_error("Failed to submit acknowledgment." if isinstance(error, kering.ExtractionError)
+                            else f"Failed to submit acknowledgment: {error}")
             self._reset_button()
             receipt = self.vault.db.receipts.get((self.recipient, self.grant_said))
             if receipt is not None and receipt.send:
@@ -369,7 +389,14 @@ class AcceptGrantDialog(LocksmithDialog):
                     self.delivery_notice.setText(
                         "Acceptance preparation is saved. See Credentials → Activity for its status.")
 
+    def _on_dhke_event(self, doer_name: str, event_type: str, data: dict):
+        if (doer_name, event_type) == ('Dhke', 'established') and data.get('grant') == self.grant_said:
+            self.dhke_notice.hide()
+
     def _disconnect(self):
+        if getattr(self, '_dhke_listening', False):
+            self.vault.signals.doer_event.disconnect(self._on_dhke_event)
+            self._dhke_listening = False
         if self._listening:
             self.vault.signals.doer_event.disconnect(self._on_doer_event)
             self._listening = False
